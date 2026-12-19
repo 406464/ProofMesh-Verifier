@@ -468,3 +468,31 @@ fn queue_never_mutates_request_bindings() {
     }
     let _ = json!({}); // keep serde_json Value import used in this test module
 }
+
+#[test]
+fn parity_capability_matrix_stays_not_run_offline() {
+    // The five verifier stages listed in docs/PARITY.md are bound and queued
+    // verbatim, but the offline queue never produces a verdict for any of them.
+    for capability in [
+        "lean4:l1",
+        "lean4:axioms",
+        "lean4:module-build",
+        "lean4:l2",
+        "lean4:certificate",
+    ] {
+        let mut req = request(&format!("parity-{}", capability.replace(':', "-")));
+        req.capability = capability.into();
+        let previewed = preview(&serde_json::to_vec(&req).unwrap()).unwrap();
+        assert_eq!(previewed["execution"], "not_run", "{capability}");
+        assert_eq!(previewed["verdict"], Value::Null, "{capability}");
+
+        let mut queue = VerifierQueue::in_memory(QueueConfig::default());
+        queue.enqueue(req.clone(), 100).unwrap();
+        let claimed = claim(&mut queue, "worker-a", 100);
+        assert_eq!(claimed.request.capability, capability);
+        let offline = receipt(&claimed, Outcome::NotRun, None, false);
+        assert!(queue.complete(&offline, 110).is_ok(), "{capability}");
+        let view = queue.query(&req.request_id).unwrap();
+        assert_eq!(view.receipt.unwrap().outcome, Outcome::NotRun);
+    }
+}
