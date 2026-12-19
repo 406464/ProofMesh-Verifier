@@ -58,7 +58,7 @@ cargo test --locked
 
 ## 分项对拍与迁移
 
-见 `docs/PARITY.md`。
+见 `docs/PARITY.md`；`public_verification_jobs` ↔ `verification_jobs` 的桥接调查、`enqueue_no_worker_bridge` 诊断与防重复派发约束见 `docs/QUEUE_BRIDGE.md`。
 
 ## 协作
 
