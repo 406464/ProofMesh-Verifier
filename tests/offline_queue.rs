@@ -237,7 +237,10 @@ fn receipt_replay_returns_same_receipt_and_different_content_conflicts() {
     // Same request with different receipt content conflicts.
     let mut changed = first.clone();
     changed.issued_by = "worker-b".into();
-    assert!(queue.complete(&changed, 112).is_err());
+    assert!(matches!(
+        queue.complete(&changed, 112).unwrap_err(),
+        pm_verifier_contract::QueueError::ReceiptConflict { .. }
+    ));
     let view = queue.query("r1").unwrap();
     assert_eq!(view.state, JobState::Completed);
     assert_eq!(view.receipt, Some(first));

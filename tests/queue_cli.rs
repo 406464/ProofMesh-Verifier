@@ -181,6 +181,50 @@ fn offline_queue_cli_roundtrip_then_controlled_verdict() {
     let (_, view) = run(&["query", "--state-dir", &dir, "--request-id", "r2"], None);
     assert_eq!(view["receipt"]["outcome"], "passed");
 
+    // `--offline-only` revokes the simulated trust again: a later attempt to
+    // record a passing receipt is refused, and offline never issues verdicts.
+    let (_, _) = run(
+        &["enqueue", "--state-dir", &dir, "--now", "220"],
+        Some(&request("r2b")),
+    );
+    let (_, claim2b) = run(
+        &[
+            "claim",
+            "--state-dir",
+            &dir,
+            "--now",
+            "220",
+            "--worker",
+            "w1",
+        ],
+        None,
+    );
+    let pass2b = receipt_from_claim(&claim2b, "passed", None, true);
+    let (code, refused_again) = run(
+        &[
+            "complete",
+            "--state-dir",
+            &dir,
+            "--now",
+            "230",
+            "--offline-only",
+        ],
+        Some(&pass2b),
+    );
+    assert_eq!(code, 1, "{refused_again}");
+    assert!(refused_again["error"]
+        .as_str()
+        .unwrap()
+        .contains("not a trusted controlled executor"));
+    // The offline queue accepts the same lease with a not_run receipt.
+    let not_run2b = receipt_from_claim(&claim2b, "not_run", None, false);
+    let (code, accepted2b) = run(
+        &["complete", "--state-dir", &dir, "--now", "230"],
+        Some(&not_run2b),
+    );
+    assert_eq!(code, 0, "{accepted2b}");
+    assert_eq!(accepted2b["receipt"]["outcome"], "not_run");
+
     // reap on an expired lease requeues with the next epoch
     let (_, _) = run(
         &["enqueue", "--state-dir", &dir, "--now", "300"],

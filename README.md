@@ -48,6 +48,7 @@ cargo test --locked
 ```
 
 - `tests/envelopes.rs`：原有离线预览契约（2 条）。
+- CLI 的 `--trusted-executor <id>` 只用于离线模拟受控执行端（把 `trusted_executor` 写入本地 queue.json 以记录 `passed`/`failed`）；`--offline-only` 可显式撤销该信任回到纯离线，默认（无 flag）永远是 `None`。
 - `tests/offline_queue.rs`：协议校验、入队幂等/冲突、8 线程并发认领、租约过期重排与新 epoch、旧租约拒绝、回执重放/冲突、全部绑定字段冲突、离线永不签发 verdict、受控执行端模拟、outcome/failure_class 组合、旧租约不能改写新 work_version、重启持久化、请求绑定不被修改（11 条）。
 - `tests/queue_cli.rs`：CLI 入队/重复/认领/查询/回执/拒绝伪造 pass/受控通过/reap 换租（1 条）。
 
