@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "request_id": "demo-lean4-proof",
+  "project_id": "demo",
+  "bench_id": "lean4-proof",
+  "manifest_version": "0.1.0",
+  "work_id": "work-lean4-proof",
+  "work_version": 1,
+  "delivery_id": "delivery-lean4-proof",
+  "capability": "lean4:l1",
+  "environment_id": "fixture-v1",
+  "content_sha256": "5d662fe352e21e04c5597d608de7350a8ebfa1df9f52a397cc70d04c8daa10d6"
+}

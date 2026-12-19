@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "request_id": "demo-parity-725",
+  "project_id": "demo",
+  "bench_id": "parity-725",
+  "manifest_version": "0.1.0",
+  "work_id": "work-parity-725",
+  "work_version": 1,
+  "delivery_id": "delivery-parity-725",
+  "capability": "lab725:holdout-check",
+  "environment_id": "fixture-v1",
+  "content_sha256": "3b331a2ce74ad62db808c55e343483f2f41e2643c4d047b55993a9213efab5eb"
+}
