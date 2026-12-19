@@ -1,53 +1,25 @@
-//! Offline envelope validation only. No jobs, network, or authoritative verdicts.
-use serde::{Deserialize, Serialize};
+//! Offline Verifier contract: versioned requests, leases, receipts and an
+//! offline queue state machine. No jobs run, no network is used and no
+//! authoritative verdict is issued here.
+
+pub mod protocol;
+pub mod queue;
+
+pub use protocol::{
+    ExecutionLease, FailureClass, Outcome, ProtocolError, Receipt, Request, SCHEMA_VERSION,
+};
+pub use queue::{
+    Claim, CompleteOutcome, EnqueueOutcome, JobRecord, JobState, QueryView, QueueConfig,
+    QueueError, VerifierQueue, QUEUE_SCHEMA_VERSION,
+};
+
 use serde_json::{json, Value};
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    schema_version: u8,
-    request_id: String,
-    project_id: String,
-    bench_id: String,
-    manifest_version: String,
-    work_id: String,
-    work_version: u64,
-    delivery_id: String,
-    capability: String,
-    environment_id: String,
-    content_sha256: String,
-}
-
-fn identifier(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
-}
-
+/// Offline preview of a workbench request (kept from the initial contract).
+/// Valid requests always echo the request with `execution: "not_run"` and a
+/// null verdict; malformed or privileged fields return `None`.
 pub fn preview(bytes: &[u8]) -> Option<Value> {
     let req: Request = serde_json::from_slice(bytes).ok()?;
-    if req.schema_version != 1
-        || req.work_version == 0
-        || ![
-            &req.request_id,
-            &req.project_id,
-            &req.bench_id,
-            &req.manifest_version,
-            &req.work_id,
-            &req.delivery_id,
-            &req.capability,
-            &req.environment_id,
-        ]
-        .iter()
-        .all(|id| identifier(id))
-        || req.content_sha256.len() != 64
-        || !req
-            .content_sha256
-            .bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-    {
-        return None;
-    }
+    req.validate().ok()?;
     Some(json!({"request": req, "mode":"offline", "execution":"not_run", "verdict":null}))
 }
