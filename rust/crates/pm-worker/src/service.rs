@@ -263,9 +263,9 @@ fn parse_runner_allowlist_env(
 ) -> Result<Option<BTreeSet<PathBuf>>, ServiceError> {
     match raw {
         Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => Err(ServiceError::Config(
-            "non-UTF-8 PM_VERIFY_RUNNER_ALLOWLIST",
-        )),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err(ServiceError::Config("non-UTF-8 PM_VERIFY_RUNNER_ALLOWLIST"))
+        }
         Ok(val) => parse_runner_allowlist(&val).map(Some),
     }
 }

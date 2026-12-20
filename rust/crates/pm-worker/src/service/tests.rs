@@ -139,15 +139,7 @@ fn runner_allowlist_env_fails_closed_on_empty_and_malformed_values() {
         parse_runner_allowlist_env(Err(env::VarError::NotPresent)).unwrap(),
         None
     );
-    for bad in [
-        "",
-        "   ",
-        ",",
-        ":",
-        "/bin/sh:",
-        ":/bin/sh",
-        "relative/bin",
-    ] {
+    for bad in ["", "   ", ",", ":", "/bin/sh:", ":/bin/sh", "relative/bin"] {
         assert!(
             matches!(
                 parse_runner_allowlist_env(Ok(bad.to_owned())),
