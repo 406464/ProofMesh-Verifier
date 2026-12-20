@@ -15,4 +15,4 @@ cargo run --locked --quiet < examples/lean4-proof.json
 cargo run --locked --quiet < examples/parity-725.json
 ```
 
-参见 [docs/PARITY.md](docs/PARITY.md)、[docs/QUEUE_BRIDGE.md](docs/QUEUE_BRIDGE.md)、[主仓架构提案](https://github.com/ProofMesh-org/ProofMesh/issues/885) 与 [本仓 #1](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/1) / [#3](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/3)。开发变更请基于 `dev`，稳定基线保留在 `main`。
+参见 [docs/PARITY.md](docs/PARITY.md)、[docs/QUEUE_BRIDGE.md](docs/QUEUE_BRIDGE.md)、[docs/CUTOVER_AND_SWITCHOVER.md](docs/CUTOVER_AND_SWITCHOVER.md)、[主仓架构提案](https://github.com/ProofMesh-org/ProofMesh/issues/885) 与 [本仓 #1](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/1) / [#3](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/3) / [#9](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/9)。开发变更请基于 `dev`，稳定基线保留在 `main`。

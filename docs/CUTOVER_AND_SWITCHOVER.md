@@ -1,0 +1,52 @@
+# 停服切换与 Worker 换端指南
+
+本指南适用于将 `ProofMesh` 主仓内置的 `pm-worker` / `pm-executor` 切换至独立仓库 `ProofMesh-org/ProofMesh-Verifier`（关联 `ProofMesh#985` / `ProofMesh#1018` 与本仓 `#9`）。
+
+## 1. 切换前置检查清单
+- 本仓 CI 全绿：`cargo fmt --all --check`、`cargo clippy --workspace --locked --all-targets -- -D warnings`、`cargo test --workspace --locked` 以及 `tests/service_e2e.py`（涵盖 Lean `4.36.0` L1 编译与 `sorry` 拒收、角色鉴权隔离、服务重启回读、外部实验 Runner `Lab Runner Contract v1` 绑定校验与拒收 `lean4:*` 冒充）。
+- 主仓 `tests/cross_repo/workbenches-v1.json` 中 `verifier.commit` 已固定为本仓验收通过的 40 位 SHA。
+- 已为每个独立 `(capability, environment_id)` 实例准备 **3 个互不相同、≥32 字节纯 ASCII 可见字符的密钥**：
+  - `PM_VERIFY_SUBMIT_TOKEN`（仅供主仓 Host / `verifier-shadow` 调用 `/v1/enqueue` 与 `/v1/status`）；
+  - `PM_VERIFY_WORKER_TOKEN`（仅供 `pm-worker` 调用 `/v1/claim`、`/v1/renew` 与 `/v1/complete`）；
+  - `PM_VERIFY_RECEIPT_KEY`（用于服务端 HMAC-SHA256 签发回执与主仓端验签）。
+
+## 2. 停服窗口操作步骤
+1. **停写并记录在途状态**：暂停主仓派发新的验证任务，等待在途任务完成或导出未决任务 ID 列表留存对账。
+2. **构建并启动独立 `pm-verifier-server`**：
+   ```sh
+   cargo build --locked --release --bins
+   install -d -m 0700 /var/lib/pm-verifier/lean4-l1
+   PM_VERIFY_BIND=127.0.0.1:8791 \
+   PM_VERIFY_STATE=/var/lib/pm-verifier/lean4-l1 \
+   PM_VERIFY_WORKER_ID=verifier-lean4-01 \
+   PM_VERIFY_CAPABILITY=lean4:l1 \
+   PM_VERIFY_ENVIRONMENT=lean436 \
+   PM_VERIFY_SUBMIT_TOKEN=... \
+   PM_VERIFY_WORKER_TOKEN=... \
+   PM_VERIFY_RECEIPT_KEY=... \
+   ./target/release/pm-verifier-server
+   ```
+   - 默认仅绑定 `127.0.0.1:8791`；如需跨机访问，必须置于 HTTPS/TLS 反向代理之后，禁止直接暴露明文端口。
+   - 若同时承载外部实验能力（如 `lab725:holdout-check`），使用**独立的状态目录、独立端口与独立密钥**启动第二个 `pm-verifier-server` 实例，绝不混用 `lean4:l1` 的 `PM_VERIFY_WORKER_TOKEN` 与 `PM_VERIFY_RECEIPT_KEY`。
+3. **Worker 换端（Lean 4 或外部实验 Runner）**：
+   - 将管理员审计后的本地预置计划 JSON 写入绝对路径目录 `PM_VERIFY_PLANS`（文件名为 `sha256(request_id).json`，目录对非管理员只读）。
+   - 启动单次消费：
+     ```sh
+     PM_VERIFY_URL=http://127.0.0.1:8791 \
+     PM_VERIFY_PLANS=/var/lib/pm-verifier/plans \
+     PM_VERIFY_WORKER_ID=verifier-lean4-01 \
+     PM_VERIFY_WORKER_TOKEN=... \
+     /opt/proofmesh/pm-worker --service-once
+     ```
+   - **信任边界红线**：非 `lean4:*` 能力（如 `lab725:holdout-check`）的 Runner 计划在 `pm-worker` 端拒绝执行 `lean4:*` 请求，且主仓 `verifier-shadow receipt` 仅在 `capability == "lean4:l1"` 且 HMAC-SHA256 验签与 11 项字段全量一致时输出 `verification_status: "verified"`。
+
+## 3. 切换后冒烟验收
+1. 在主仓侧使用 `verifier-shadow dispatch <SCOPE.json> <DELIVERY_ID>` 入队 1 条合成验证单，确认返回 `enqueued`（重复调用返回 `replayed`）。
+2. 执行 `pm-worker --service-once` 完成编译/运行并回写回执。
+3. 使用 `verifier-shadow receipt <SCOPE.json> <DELIVERY_ID>` 确认 HMAC-SHA256 验签通过且 `verification_status` 符合预期（`lean4:l1` 正例为 `verified`，`sorry` 反例与非 Lean 能力保持 `unverified`）。
+4. 重启 `pm-verifier-server`，再次调用 `verifier-shadow receipt` 确认返回完全一致的已签名回执。
+
+## 4. 回滚步骤
+1. 立即停止主仓向新 `PM_VERIFY_URL` 的 `dispatch` 派发，并停止 `pm-worker` 调度。
+2. 保留 `/var/lib/pm-verifier/*` 状态目录与已签发回执日志，供事后人工对账（严禁删除状态目录掩盖已出局回执）。
+3. 将主仓回滚至切换前固定版本与数据库快照并恢复旧版调度；若存在新队列已完成但未回写主仓的回执，须逐条人工核验 `signed.payload` 与 `signed.mac` 后再决定是否重算。
