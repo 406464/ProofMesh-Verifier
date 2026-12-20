@@ -1,7 +1,7 @@
 //! Local checks in an already isolated, immutable Lean workspace.
 //! This adapter does not provision isolation, grant admission or emit L2 receipts.
 use crate::{guard, probe, LeanProbe, Limits, ProbeOutcome, TrustedBaseline};
-use pm_domain::{goldbach_gap::strict_lean_tokens, ExecutionClass};
+use pm_domain::{lean_guard::strict_lean_tokens, ExecutionClass};
 use std::{
     collections::BTreeSet,
     path::Path,

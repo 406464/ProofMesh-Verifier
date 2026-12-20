@@ -719,11 +719,20 @@ dependencies = [
 name = "pm-verifier-contract"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "pm-verifier-server"
+version = "3.3.0"
+dependencies = [
  "axum",
  "hex",
  "hmac",
  "hyper",
  "hyper-util",
+ "pm-verifier-contract",
  "serde",
  "serde_json",
  "sha2",

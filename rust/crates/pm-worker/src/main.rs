@@ -1,16 +1,37 @@
 use std::{env, process::ExitCode};
 #[cfg(target_os = "linux")]
 mod node_cli;
-const USAGE:&str="Usage: pm-worker --version\n       pm-worker (--personal | --shared-drafts) [--once] [--url URL] [--worker-id ID] [--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n       pm-worker --bundle-info\n       pm-worker --probe-host --url URL --worker-id ID\nProbe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire.";
+const USAGE: &str = concat!(
+    "Usage: pm-worker --version\n",
+    "       pm-worker (--service | --service-once) [--url URL] [--plans DIR] [--worker-id ID] ",
+    "[--capability CAP] [--environment ENV] [--poll-ms MS] [--renew-secs SECS] (Linux only)\n",
+    "       pm-worker (--personal | --shared-drafts) [--once] [--url URL] [--worker-id ID] ",
+    "[--token-file PATH] [--backend lean] [--tier basic] (Linux only)\n",
+    "       pm-worker --bundle-info\n",
+    "       pm-worker --probe-host --url URL --worker-id ID\n",
+    "Probe requires a literal loopback Host and PROOFMESH_TOKEN; a returned job is left to expire."
+);
 #[cfg(target_os = "linux")]
 mod service;
 fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
-    if env::args().skip(1).eq(["--service-once"]) {
-        return match service::once() {
+    if matches!(
+        env::args().nth(1).as_deref(),
+        Some("--service" | "--service-once")
+    ) {
+        let mut service_args = env::args().skip(1);
+        let continuous = service_args.next().as_deref() == Some("--service");
+        let options = match service::Options::parse(service_args) {
+            Ok(opts) => opts,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::from(2);
+            }
+        };
+        return match service::run(options, continuous) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(_) => {
-                eprintln!("Verifier service request failed");
+            Err(err) => {
+                eprintln!("{err}");
                 ExitCode::FAILURE
             }
         };

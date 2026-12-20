@@ -1,88 +1,285 @@
-//! One lease per invocation. Only an operator-pinned local job may execute.
-use pm_executor::{
-    verification::{Module, Verifier},
-    Limits, TrustedBaseline,
-};
+//! Production verifier queue worker (`--service` and `--service-once`).
+//!
+//! Only operator-pinned local plans under `PM_VERIFY_PLANS` may execute.
+//! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
+mod plan;
+#[cfg(test)]
+mod tests;
+
+use self::plan::{dispatch_plan, is_safe_abs_path, load_plan};
 use pm_verifier_contract::protocol::{
-    is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt, Request, SCHEMA_VERSION,
+    is_valid_identifier, ExecutionLease, FailureClass, Outcome, Receipt, Request,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use serde_json::json;
 use std::{
-    env, fs,
-    io::{Read, Write},
-    path::PathBuf,
-    process::{Command, Stdio},
-    sync::atomic::AtomicBool,
+    collections::BTreeSet,
+    env, fmt, fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
-const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
-const MAX_RUNNER_TIMEOUT_SECS: u64 = 120;
-const DEFAULT_RUNNER_OUTPUT_BYTES: usize = 65_536;
-const MAX_RUNNER_OUTPUT_BYTES: usize = 262_144;
+const DEFAULT_POLL_MS: u64 = 1_000;
+const MIN_POLL_MS: u64 = 50;
+const MAX_POLL_MS: u64 = 60_000;
+const MAX_BACKOFF_SECS: u64 = 30;
+const MAX_RENEW_SECS: u64 = 60;
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Plan {
-    Lean(LeanPlan),
-    Runner(RunnerPlan),
+const RENEW_ACTIVE: u8 = 0;
+const RENEW_LOST: u8 = 1;
+const RENEW_UNAUTHORIZED: u8 = 2;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::Release);
 }
 
-impl Plan {
-    fn request(&self) -> &Request {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceError {
+    Config(&'static str),
+    Signal,
+    Transport,
+    Unauthorized,
+    HttpStatus(u16),
+    Decode(&'static str),
+    LeaseBinding,
+    LeaseLost,
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Lean(p) => &p.request,
-            Self::Runner(p) => &p.request,
+            Self::Config(msg) => write!(f, "verifier service config error: {msg}"),
+            Self::Signal => write!(f, "verifier service error: failed to install signal handler"),
+            Self::Transport => write!(f, "verifier service error: transport failure"),
+            Self::Unauthorized => write!(f, "verifier service error: authentication rejected"),
+            Self::HttpStatus(code) => write!(f, "verifier service error: HTTP status {code}"),
+            Self::Decode(msg) => write!(f, "verifier service error: invalid response ({msg})"),
+            Self::LeaseBinding => write!(f, "verifier service error: lease binding mismatch"),
+            Self::LeaseLost => write!(f, "verifier service error: lease lost during execution"),
         }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LeanPlan {
-    request: Request,
-    source: String,
-    signatures: Vec<String>,
-    lean: PathBuf,
-    directory: PathBuf,
-    revision: String,
-    toolchain: String,
-    manifest_sha256: String,
+impl std::error::Error for ServiceError {}
+
+impl ServiceError {
+    fn is_transient(&self) -> bool {
+        matches!(self, Self::Transport | Self::HttpStatus(429 | 500..=599))
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunnerPlan {
-    request: Request,
-    program: PathBuf,
-    #[serde(default)]
-    args: Vec<String>,
-    input_file: PathBuf,
-    #[serde(default = "default_runner_timeout")]
-    timeout_secs: u64,
-    #[serde(default = "default_runner_output_bytes")]
-    max_output_bytes: usize,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub url: Option<String>,
+    pub plans: Option<PathBuf>,
+    pub worker_id: Option<String>,
+    pub capability: Option<String>,
+    pub environment: Option<String>,
+    pub poll_ms: Option<u64>,
+    pub renew_secs: Option<u64>,
 }
 
-fn default_runner_timeout() -> u64 {
-    DEFAULT_RUNNER_TIMEOUT_SECS
+impl Options {
+    pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, ServiceError> {
+        let mut options = Self::default();
+        let mut seen = BTreeSet::new();
+        while let Some(flag) = args.next() {
+            if !seen.insert(flag.clone()) {
+                return Err(ServiceError::Config("duplicate CLI flag"));
+            }
+            let value = args
+                .next()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .ok_or(ServiceError::Config("missing or invalid flag value"))?;
+            match flag.as_str() {
+                "--url" => options.url = Some(value),
+                "--plans" => options.plans = Some(PathBuf::from(value)),
+                "--worker-id" => options.worker_id = Some(value),
+                "--capability" => options.capability = Some(value),
+                "--environment" => options.environment = Some(value),
+                "--poll-ms" => {
+                    let ms = value
+                        .parse::<u64>()
+                        .map_err(|_| ServiceError::Config("invalid --poll-ms"))?;
+                    options.poll_ms = Some(ms);
+                }
+                "--renew-secs" => {
+                    let secs = value
+                        .parse::<u64>()
+                        .map_err(|_| ServiceError::Config("invalid --renew-secs"))?;
+                    options.renew_secs = Some(secs);
+                }
+                _ => return Err(ServiceError::Config("unknown service CLI flag")),
+            }
+        }
+        Ok(options)
+    }
 }
 
-fn default_runner_output_bytes() -> usize {
-    DEFAULT_RUNNER_OUTPUT_BYTES
+struct ServiceConfig {
+    base: reqwest::Url,
+    token: String,
+    worker_id: String,
+    capability: Option<String>,
+    environment: Option<String>,
+    plans: PathBuf,
+    poll_interval: Duration,
+    renew_interval: Option<Duration>,
+    runner_allowlist: Option<BTreeSet<PathBuf>>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunnerResult {
-    schema_version: u8,
-    request_id: String,
-    config_sha256: String,
-    result_sha256: String,
-    outcome: Outcome,
+impl ServiceConfig {
+    fn load(options: Options) -> Result<Self, ServiceError> {
+        let raw_url = match options.url {
+            Some(v) => v,
+            None => env::var("PM_VERIFY_URL")
+                .map_err(|_| ServiceError::Config("missing PM_VERIFY_URL"))?,
+        };
+        let base = reqwest::Url::parse(&raw_url)
+            .map_err(|_| ServiceError::Config("invalid verifier URL"))?;
+        if !(base.scheme() == "https"
+            || (base.scheme() == "http" && matches!(base.host_str(), Some("127.0.0.1" | "[::1]"))))
+            || base.path() != "/"
+            || base.query().is_some()
+            || base.fragment().is_some()
+            || !base.username().is_empty()
+            || base.password().is_some()
+        {
+            return Err(ServiceError::Config("invalid verifier origin"));
+        }
+
+        let token = env::var("PM_VERIFY_WORKER_TOKEN")
+            .ok()
+            .filter(|s| s.len() >= 32 && s.bytes().all(|b| b.is_ascii_graphic()))
+            .ok_or(ServiceError::Config(
+                "missing or invalid PM_VERIFY_WORKER_TOKEN",
+            ))?;
+
+        let worker_id = match options.worker_id {
+            Some(v) => v,
+            None => env::var("PM_VERIFY_WORKER_ID")
+                .map_err(|_| ServiceError::Config("missing PM_VERIFY_WORKER_ID"))?,
+        };
+        if !is_valid_identifier(&worker_id) {
+            return Err(ServiceError::Config("invalid worker_id"));
+        }
+
+        let capability = match options.capability {
+            Some(v) => Some(v),
+            None => optional_env_var("PM_VERIFY_CAPABILITY")?,
+        };
+        if !capability.as_deref().is_none_or(is_valid_identifier) {
+            return Err(ServiceError::Config("invalid capability"));
+        }
+
+        let environment = match options.environment {
+            Some(v) => Some(v),
+            None => optional_env_var("PM_VERIFY_ENVIRONMENT")?,
+        };
+        if !environment.as_deref().is_none_or(is_valid_identifier) {
+            return Err(ServiceError::Config("invalid environment"));
+        }
+
+        let plans = match options.plans {
+            Some(p) => p,
+            None => PathBuf::from(
+                env::var_os("PM_VERIFY_PLANS")
+                    .ok_or(ServiceError::Config("missing PM_VERIFY_PLANS"))?,
+            ),
+        };
+        if !is_safe_abs_path(&plans) || !plans.is_dir() {
+            return Err(ServiceError::Config("absolute plans directory required"));
+        }
+
+        let poll_ms = match options.poll_ms {
+            Some(ms) => ms,
+            None => match optional_env_var("PM_VERIFY_POLL_MS")? {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| ServiceError::Config("invalid PM_VERIFY_POLL_MS"))?,
+                None => DEFAULT_POLL_MS,
+            },
+        };
+        if !(MIN_POLL_MS..=MAX_POLL_MS).contains(&poll_ms) {
+            return Err(ServiceError::Config(
+                "poll_ms out of allowed range [50, 60000]",
+            ));
+        }
+
+        let renew_secs = match options.renew_secs {
+            Some(secs) => Some(secs),
+            None => match optional_env_var("PM_VERIFY_RENEW_SECS")? {
+                Some(raw) => Some(
+                    raw.parse::<u64>()
+                        .map_err(|_| ServiceError::Config("invalid PM_VERIFY_RENEW_SECS"))?,
+                ),
+                None => None,
+            },
+        };
+        if renew_secs.is_some_and(|secs| !(1..=MAX_RENEW_SECS).contains(&secs)) {
+            return Err(ServiceError::Config(
+                "renew_secs out of allowed range [1, 60]",
+            ));
+        }
+
+        let runner_allowlist = match optional_env_var("PM_VERIFY_RUNNER_ALLOWLIST")? {
+            Some(raw) => Some(parse_runner_allowlist(&raw)?),
+            None => None,
+        };
+
+        Ok(Self {
+            base,
+            token,
+            worker_id,
+            capability,
+            environment,
+            plans,
+            poll_interval: Duration::from_millis(poll_ms),
+            renew_interval: renew_secs.map(Duration::from_secs),
+            runner_allowlist,
+        })
+    }
+}
+
+fn optional_env_var(name: &'static str) -> Result<Option<String>, ServiceError> {
+    match env::var(name) {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ServiceError::Config("non-UTF-8 env var")),
+        Ok(v) if v.is_empty() => Ok(None),
+        Ok(v) => Ok(Some(v)),
+    }
+}
+
+fn parse_runner_allowlist(raw: &str) -> Result<BTreeSet<PathBuf>, ServiceError> {
+    let mut set = BTreeSet::new();
+    for entry in raw.split(':') {
+        if entry.is_empty() {
+            return Err(ServiceError::Config(
+                "empty entry in PM_VERIFY_RUNNER_ALLOWLIST",
+            ));
+        }
+        let path = Path::new(entry);
+        if !is_safe_abs_path(path) {
+            return Err(ServiceError::Config(
+                "relative or traversal path in allowlist",
+            ));
+        }
+        let canonical = fs::canonicalize(path)
+            .map_err(|_| ServiceError::Config("allowlisted runner path cannot be resolved"))?;
+        set.insert(canonical);
+    }
+    if set.is_empty() {
+        return Err(ServiceError::Config("empty PM_VERIFY_RUNNER_ALLOWLIST"));
+    }
+    Ok(set)
 }
 
 #[derive(Deserialize)]
@@ -91,212 +288,181 @@ struct Claim {
     request: Request,
 }
 
-fn execute_lean(plan: &LeanPlan) -> (Outcome, Option<FailureClass>) {
-    let verifier = Verifier {
-        lean: &plan.lean,
-        lake: None,
-        directory: &plan.directory,
-        workspace_lock: &plan.directory.join(".workspace.lock"),
-        baseline: TrustedBaseline {
-            lean_toolchain: &plan.toolchain,
-            lake_manifest_sha256: &plan.manifest_sha256,
-            project_revision: &plan.revision,
-        },
-        memory_mb: 1024,
-        threads: 1,
-        limits: Limits {
-            timeout: Duration::from_secs(60),
-            output_bytes: 65536,
-            address_space_bytes: 16 << 30,
-        },
-    };
-    let signatures = plan
-        .signatures
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let result = verifier.verify(
-        &Module {
-            source: &plan.source,
-            signatures: &signatures,
-            allowed_imports: &Default::default(),
-            target_module: None,
-        },
-        &AtomicBool::new(false),
-    );
-    if result.ok && result.guard_ok && result.compiler_checked {
-        (Outcome::Passed, None)
-    } else if result.counts_toward_job_outcome() {
-        (Outcome::Failed, Some(FailureClass::ProofRejected))
-    } else {
-        (Outcome::InfraFault, Some(FailureClass::Environment))
+fn check_status(
+    resp: reqwest::blocking::Response,
+) -> Result<reqwest::blocking::Response, ServiceError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    match status.as_u16() {
+        401 | 403 => Err(ServiceError::Unauthorized),
+        code => Err(ServiceError::HttpStatus(code)),
     }
 }
 
-fn validate_runner_plan(plan: &RunnerPlan, request: &Request) -> bool {
-    !request.capability.starts_with("lean4:")
-        && plan.program.is_absolute()
-        && plan.input_file.is_absolute()
-        && (1..=MAX_RUNNER_TIMEOUT_SECS).contains(&plan.timeout_secs)
-        && (1024..=MAX_RUNNER_OUTPUT_BYTES).contains(&plan.max_output_bytes)
-        && fs::read(&plan.input_file)
-            .ok()
-            .is_some_and(|data| hex::encode(Sha256::digest(&data)) == request.content_sha256)
+fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Duration>) -> Duration {
+    override_interval.unwrap_or_else(|| {
+        let ttl = lease.expires_at.saturating_sub(lease.acquired_at);
+        Duration::from_secs((ttl / 3).clamp(5, 40))
+    })
 }
 
-fn parse_runner_result(bytes: &[u8], request: &Request) -> (Outcome, Option<FailureClass>) {
-    let Ok(parsed) = serde_json::from_slice::<RunnerResult>(bytes) else {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    };
-    if parsed.schema_version != SCHEMA_VERSION
-        || parsed.request_id != request.request_id
-        || !is_valid_sha256_hex(&parsed.config_sha256)
-        || !is_valid_sha256_hex(&parsed.result_sha256)
-    {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    }
-    match parsed.outcome {
-        Outcome::Passed => (Outcome::Passed, None),
-        Outcome::Failed => (Outcome::Failed, Some(FailureClass::ProofRejected)),
-        Outcome::InfraFault | Outcome::NotRun => {
-            (Outcome::InfraFault, Some(FailureClass::Environment))
+struct RenewControl {
+    done: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+}
+
+impl RenewControl {
+    fn new() -> Self {
+        Self {
+            done: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(AtomicU8::new(RENEW_ACTIVE)),
         }
     }
 }
 
-fn execute_runner(plan: &RunnerPlan) -> (Outcome, Option<FailureClass>) {
-    let Ok(job_bytes) = serde_json::to_vec(&plan.request) else {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    };
-    let mut child = match Command::new(&plan.program)
-        .args(&plan.args)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        if stdin.write_all(&job_bytes).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return (Outcome::InfraFault, Some(FailureClass::Environment));
-        }
-    }
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    };
-    let limit = plan.max_output_bytes;
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let ok = stdout.take(limit as u64 + 1).read_to_end(&mut buf).is_ok();
-        (ok, buf)
-    });
-    let deadline = Instant::now() + Duration::from_secs(plan.timeout_secs);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return (Outcome::InfraFault, Some(FailureClass::Timeout));
+fn spawn_lease_renewer(
+    client: Client,
+    renew_url: reqwest::Url,
+    token: String,
+    lease: &ExecutionLease,
+    interval: Duration,
+    control: &RenewControl,
+) -> thread::JoinHandle<()> {
+    let request_id = lease.request_id.clone();
+    let lease_id = lease.lease_id.clone();
+    let worker_id = lease.worker_id.clone();
+    let done = control.done.clone();
+    let cancel = control.cancel.clone();
+    let state = control.state.clone();
+    thread::spawn(move || {
+        let mut next_renew = Instant::now() + interval;
+        while !done.load(Ordering::Acquire) {
+            if STOP.load(Ordering::Acquire) {
+                cancel.store(true, Ordering::Release);
+                break;
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return (Outcome::InfraFault, Some(FailureClass::Environment));
+            if Instant::now() >= next_renew {
+                let res = client
+                    .post(renew_url.clone())
+                    .bearer_auth(&token)
+                    .json(&json!({ "request_id": request_id, "lease_id": lease_id }))
+                    .send();
+                match res {
+                    Ok(resp) if resp.status().is_success() => {
+                        let valid = resp.json::<ExecutionLease>().ok().is_some_and(|renewed| {
+                            renewed.validate().is_ok()
+                                && renewed.lease_id == lease_id
+                                && renewed.request_id == request_id
+                                && renewed.worker_id == worker_id
+                        });
+                        if !valid {
+                            state.store(RENEW_LOST, Ordering::Release);
+                            cancel.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+                        state.store(RENEW_UNAUTHORIZED, Ordering::Release);
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    Ok(resp) if matches!(resp.status().as_u16(), 404 | 409) => {
+                        state.store(RENEW_LOST, Ordering::Release);
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    Ok(_) | Err(_) => {
+                        eprintln!("verifier service warning: transient lease renewal failure");
+                    }
+                }
+                next_renew = Instant::now() + interval;
             }
+            thread::sleep(Duration::from_millis(50));
         }
-    };
-    let Ok((read_ok, buf)) = reader.join() else {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    };
-    if !read_ok {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    }
-    if buf.len() > limit {
-        return (Outcome::InfraFault, Some(FailureClass::ResourceLimit));
-    }
-    if !status.is_some_and(|s| s.success()) {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    }
-    parse_runner_result(&buf, &plan.request)
+    })
 }
 
-fn dispatch_plan(plan: Plan, request: &Request) -> (Outcome, Option<FailureClass>) {
-    if plan.request() != request {
-        return (Outcome::InfraFault, Some(FailureClass::Environment));
-    }
-    match plan {
-        Plan::Lean(p)
-            if request.capability == "lean4:l1"
-                && hex::encode(Sha256::digest(p.source.as_bytes())) == request.content_sha256 =>
-        {
-            execute_lean(&p)
-        }
-        Plan::Runner(p) if validate_runner_plan(&p, request) => execute_runner(&p),
-        _ => (Outcome::InfraFault, Some(FailureClass::Environment)),
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TickOutcome {
+    Idle,
+    Processed,
+    Stopped,
 }
 
-pub fn once() -> Result<(), Box<dyn std::error::Error>> {
-    let base = reqwest::Url::parse(&env::var("PM_VERIFY_URL")?)?;
-    if !(base.scheme() == "https"
-        || (base.scheme() == "http" && matches!(base.host_str(), Some("127.0.0.1" | "[::1]"))))
-        || base.path() != "/"
-        || base.query().is_some()
-        || base.fragment().is_some()
-        || !base.username().is_empty()
-        || base.password().is_some()
-    {
-        return Err("invalid verifier origin".into());
-    }
-    let token = env::var("PM_VERIFY_WORKER_TOKEN")?;
-    let worker = env::var("PM_VERIFY_WORKER_ID")?;
-    let spool = PathBuf::from(env::var_os("PM_VERIFY_PLANS").ok_or("missing plans directory")?);
-    if !spool.is_absolute() {
-        return Err("absolute plans directory required".into());
-    }
-    let client = Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let post = |op: &str| {
-        client
-            .post(base.join(op).expect("constant endpoint"))
-            .bearer_auth(&token)
-    };
-    let Some(Claim { lease, request }) = post("v1/claim")
-        .send()?
-        .error_for_status()?
-        .json::<Option<Claim>>()?
+fn tick(client: &Client, cfg: &ServiceConfig) -> Result<TickOutcome, ServiceError> {
+    let claim_url = cfg
+        .base
+        .join("v1/claim")
+        .map_err(|_| ServiceError::Config("invalid claim endpoint"))?;
+    let renew_url = cfg
+        .base
+        .join("v1/renew")
+        .map_err(|_| ServiceError::Config("invalid renew endpoint"))?;
+    let complete_url = cfg
+        .base
+        .join("v1/complete")
+        .map_err(|_| ServiceError::Config("invalid complete endpoint"))?;
+
+    let claim_resp = client
+        .post(claim_url)
+        .bearer_auth(&cfg.token)
+        .send()
+        .map_err(|_| ServiceError::Transport)?;
+    let claim_resp = check_status(claim_resp)?;
+    let Some(Claim { lease, request }) = claim_resp
+        .json::<Option<Claim>>()
+        .map_err(|_| ServiceError::Decode("claim"))?
     else {
-        return Ok(());
+        return Ok(TickOutcome::Idle);
     };
-    lease.validate()?;
-    request.validate()?;
-    if lease.worker_id != worker || request.request_id != lease.request_id {
-        return Err("invalid lease binding".into());
+
+    lease.validate().map_err(|_| ServiceError::LeaseBinding)?;
+    request.validate().map_err(|_| ServiceError::LeaseBinding)?;
+    if lease.worker_id != cfg.worker_id
+        || request.request_id != lease.request_id
+        || !cfg
+            .capability
+            .as_deref()
+            .is_none_or(|c| c == request.capability)
+        || !cfg
+            .environment
+            .as_deref()
+            .is_none_or(|e| e == request.environment_id)
+    {
+        return Err(ServiceError::LeaseBinding);
     }
-    let file = spool.join(format!(
-        "{}.json",
-        hex::encode(Sha256::digest(request.request_id.as_bytes()))
-    ));
-    let plan = fs::read(file)
-        .ok()
-        .and_then(|data| serde_json::from_slice::<Plan>(&data).ok());
-    let (outcome, failure) = match plan {
-        Some(p) => dispatch_plan(p, &request),
+
+    let control = RenewControl::new();
+    let renewer = spawn_lease_renewer(
+        client.clone(),
+        renew_url,
+        cfg.token.clone(),
+        &lease,
+        compute_renew_interval(&lease, cfg.renew_interval),
+        &control,
+    );
+
+    let (outcome, failure) = match load_plan(&cfg.plans, &request.request_id) {
+        Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
         None => (Outcome::InfraFault, Some(FailureClass::Environment)),
     };
+
+    control.done.store(true, Ordering::Release);
+    let _ = renewer.join();
+
+    match control.state.load(Ordering::Acquire) {
+        RENEW_UNAUTHORIZED => return Err(ServiceError::Unauthorized),
+        RENEW_LOST => return Err(ServiceError::LeaseLost),
+        _ => {}
+    }
+    if STOP.load(Ordering::Acquire) && control.cancel.load(Ordering::Acquire) {
+        return Ok(TickOutcome::Stopped);
+    }
+
     let receipt = Receipt::from_request_and_lease(
         &request,
         &lease,
@@ -305,92 +471,77 @@ pub fn once() -> Result<(), Box<dyn std::error::Error>> {
         matches!(outcome, Outcome::Passed | Outcome::Failed),
         None,
     );
-    post("v1/complete")
+    let complete_resp = client
+        .post(complete_url)
+        .bearer_auth(&cfg.token)
         .json(&receipt)
-        .send()?
-        .error_for_status()?;
+        .send()
+        .map_err(|_| ServiceError::Transport)?;
+    let _ = check_status(complete_resp)?;
+    Ok(TickOutcome::Processed)
+}
+
+fn sleep_interruptible(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !STOP.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = (deadline - now).min(Duration::from_millis(50));
+        thread::sleep(step);
+    }
+}
+
+fn install_signal_handlers() -> Result<(), ServiceError> {
+    STOP.store(false, Ordering::Release);
+    // SAFETY: handle_stop only sets a lock-free atomic flag.
+    unsafe {
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            if libc::signal(sig, handle_stop as *const () as libc::sighandler_t) == libc::SIG_ERR {
+                return Err(ServiceError::Signal);
+            }
+        }
+    }
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
+    let cfg = ServiceConfig::load(options)?;
+    install_signal_handlers()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ServiceError::Transport)?;
 
-    fn sample_req(capability: &str, content: &[u8]) -> Request {
-        Request {
-            schema_version: 1,
-            request_id: "runner-req-1".into(),
-            project_id: "alpha".into(),
-            bench_id: "parity-725".into(),
-            manifest_version: "0.1.0".into(),
-            work_id: "w-1".into(),
-            work_version: 1,
-            delivery_id: "d-1".into(),
-            capability: capability.into(),
-            environment_id: "runner-v1".into(),
-            content_sha256: hex::encode(Sha256::digest(content)),
+    if !continuous {
+        let _ = tick(&client, &cfg)?;
+        return Ok(());
+    }
+
+    let mut backoff = cfg.poll_interval;
+    while !STOP.load(Ordering::Acquire) {
+        match tick(&client, &cfg) {
+            Ok(TickOutcome::Processed) => {
+                backoff = cfg.poll_interval;
+            }
+            Ok(TickOutcome::Idle) => {
+                backoff = cfg.poll_interval;
+                sleep_interruptible(cfg.poll_interval);
+            }
+            Ok(TickOutcome::Stopped) => break,
+            Err(ServiceError::LeaseLost) => {
+                eprintln!("verifier service warning: lease lost during execution");
+                backoff = cfg.poll_interval;
+            }
+            Err(err) if err.is_transient() => {
+                eprintln!("{err}");
+                sleep_interruptible(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
+            }
+            Err(err) => return Err(err),
         }
     }
-
-    #[test]
-    fn runner_plan_rejects_lean4_capabilities_and_digest_mismatch() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("input.json");
-        fs::write(&input, b"{\"ok\":true}").unwrap();
-        let good_req = sample_req("lab725:holdout-check", b"{\"ok\":true}");
-        let lean_req = sample_req("lean4:l1", b"{\"ok\":true}");
-        let bad_digest_req = sample_req("lab725:holdout-check", b"other");
-        let plan = RunnerPlan {
-            request: lean_req.clone(),
-            program: dir.path().join("runner.sh"),
-            args: vec![],
-            input_file: input.clone(),
-            timeout_secs: 10,
-            max_output_bytes: 4096,
-        };
-        assert!(!validate_runner_plan(&plan, &lean_req));
-        assert!(!validate_runner_plan(&plan, &bad_digest_req));
-        assert!(validate_runner_plan(&plan, &good_req));
-    }
-
-    #[test]
-    fn runner_result_validation_enforces_hashes_and_binding() {
-        let req = sample_req("lab725:holdout-check", b"payload");
-        let digest = "a".repeat(64);
-        let ok = json!({
-            "schema_version": 1,
-            "request_id": req.request_id,
-            "config_sha256": digest,
-            "result_sha256": digest,
-            "outcome": "passed"
-        });
-        assert_eq!(
-            parse_runner_result(ok.to_string().as_bytes(), &req),
-            (Outcome::Passed, None)
-        );
-        let failed = json!({
-            "schema_version": 1,
-            "request_id": req.request_id,
-            "config_sha256": digest,
-            "result_sha256": digest,
-            "outcome": "failed"
-        });
-        assert_eq!(
-            parse_runner_result(failed.to_string().as_bytes(), &req),
-            (Outcome::Failed, Some(FailureClass::ProofRejected))
-        );
-        for bad in [
-            json!({"schema_version": 2, "request_id": req.request_id, "config_sha256": digest, "result_sha256": digest, "outcome": "passed"}),
-            json!({"schema_version": 1, "request_id": "other", "config_sha256": digest, "result_sha256": digest, "outcome": "passed"}),
-            json!({"schema_version": 1, "request_id": req.request_id, "config_sha256": "BAD", "result_sha256": digest, "outcome": "passed"}),
-            json!({"schema_version": 1, "request_id": req.request_id, "config_sha256": digest, "result_sha256": digest, "outcome": "not_run"}),
-            json!({"schema_version": 1, "request_id": req.request_id, "config_sha256": digest, "result_sha256": digest, "outcome": "passed", "extra": 1}),
-        ] {
-            assert_eq!(
-                parse_runner_result(bad.to_string().as_bytes(), &req),
-                (Outcome::InfraFault, Some(FailureClass::Environment))
-            );
-        }
-    }
+    Ok(())
 }

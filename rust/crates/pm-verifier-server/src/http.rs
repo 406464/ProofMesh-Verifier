@@ -1,0 +1,689 @@
+//! Authenticated v1 HTTP queue endpoints, unauthenticated `/healthz`, and safe error mapping.
+use crate::signing::ReceiptSigner;
+use axum::{
+    extract::{DefaultBodyLimit, Request, State},
+    http::{
+        header::{self, HeaderName, HeaderValue},
+        StatusCode as Code,
+    },
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use pm_verifier_contract::{
+    protocol::{Receipt, Request as Job},
+    queue::{CompleteResult, QueueError, QueueState, QueueStore, TrustPolicy},
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+pub const MAX_BODY_BYTES: usize = 65_536;
+pub const SIGNATURE_KID_HEADER: &str = "x-pm-signature-kid";
+
+pub struct Config {
+    pub queue: QueueStore,
+    pub signer: ReceiptSigner,
+    pub host: [u8; 32],
+    pub worker: [u8; 32],
+    pub worker_id: String,
+    pub cap: String,
+    pub environment: String,
+    pub lease_ttl_secs: u64,
+    pub slots: Arc<Semaphore>,
+}
+
+pub type App = Arc<Config>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiError {
+    pub status: Code,
+    pub code: &'static str,
+}
+
+impl ApiError {
+    pub const fn new(status: Code, code: &'static str) -> Self {
+        Self { status, code }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.code }))).into_response()
+    }
+}
+
+pub fn map_queue_error(err: &QueueError) -> ApiError {
+    match err {
+        QueueError::Protocol(_) => ApiError::new(Code::BAD_REQUEST, "invalid_request"),
+        QueueError::InvalidTtl => ApiError::new(Code::BAD_REQUEST, "invalid_ttl"),
+        QueueError::InvalidMaxAttempts(_) => {
+            ApiError::new(Code::BAD_REQUEST, "invalid_max_attempts")
+        }
+        QueueError::UnknownJob(_) => ApiError::new(Code::NOT_FOUND, "not_found"),
+        QueueError::RequestConflict(_) => ApiError::new(Code::CONFLICT, "request_conflict"),
+        QueueError::BindingMismatch(_) => ApiError::new(Code::CONFLICT, "binding_mismatch"),
+        QueueError::StaleLease(_) => ApiError::new(Code::CONFLICT, "stale_lease"),
+        QueueError::ReceiptConflict(_) => ApiError::new(Code::CONFLICT, "receipt_conflict"),
+        QueueError::MaxAttemptsMismatch { .. } => {
+            ApiError::new(Code::CONFLICT, "queue_config_mismatch")
+        }
+        QueueError::UntrustedVerdict(_) => ApiError::new(Code::FORBIDDEN, "untrusted_verdict"),
+        QueueError::LockTimeout(_) => ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_busy"),
+        QueueError::CapacityExceeded(_) => {
+            ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_capacity_exceeded")
+        }
+        QueueError::TimeOverflow
+        | QueueError::CounterOverflow(_)
+        | QueueError::ClockRollback { .. }
+        | QueueError::CorruptState(_)
+        | QueueError::Io(_) => ApiError::new(Code::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+fn internal_error_category(err: &QueueError) -> &'static str {
+    match err {
+        QueueError::TimeOverflow => "time_overflow",
+        QueueError::CounterOverflow(_) => "counter_overflow",
+        QueueError::ClockRollback { .. } => "clock_rollback",
+        QueueError::CorruptState(_) => "corrupt_state",
+        QueueError::Io(_) => "io_error",
+        _ => "unexpected",
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+async fn healthz() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
+
+async fn auth(State(cfg): State<App>, req: Request, next: Next) -> Response {
+    let expected = match req.uri().path() {
+        "/v1/enqueue" | "/v1/status" => cfg.host,
+        "/v1/claim" | "/v1/renew" | "/v1/complete" => cfg.worker,
+        _ => return Code::NOT_FOUND.into_response(),
+    };
+    let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
+    let Some(token) = headers
+        .next()
+        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
+    else {
+        return Code::UNAUTHORIZED.into_response();
+    };
+    if headers.next().is_some() || !bool::from(Sha256::digest(token).as_slice().ct_eq(&expected)) {
+        return Code::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
+}
+
+async fn run_blocking<T, F>(cfg: App, f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Config) -> Result<T, QueueError> + Send + 'static,
+{
+    let permit = cfg
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(Code::TOO_MANY_REQUESTS, "too_many_requests"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f(&cfg)
+    })
+    .await
+    .map_err(|_| ApiError::new(Code::INTERNAL_SERVER_ERROR, "internal_error"))?
+    .map_err(|err| {
+        let api = map_queue_error(&err);
+        if api.status == Code::INTERNAL_SERVER_ERROR {
+            eprintln!(
+                "pm-verifier-server: queue error ({})",
+                internal_error_category(&err)
+            );
+        }
+        api
+    })
+}
+
+async fn enqueue(State(cfg): State<App>, Json(job): Json<Job>) -> Result<Json<Value>, ApiError> {
+    if job.validate().is_err() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    if job.capability != cfg.cap || job.environment_id != cfg.environment {
+        return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
+    }
+    run_blocking(cfg, move |c| {
+        c.queue.transact(|q| {
+            serde_json::to_value(q.enqueue(job)?)
+                .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))
+        })
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    request_id: String,
+}
+
+async fn status(State(cfg): State<App>, Json(id): Json<Id>) -> Result<Response, ApiError> {
+    let (body, kid) = run_blocking(cfg, move |c| {
+        c.queue.read(|q| {
+            let view = q.status(&id.request_id)?;
+            let signed = match view.receipt.as_ref() {
+                Some(receipt) => match c.signer.load(&id.request_id, receipt)? {
+                    Some(existing) => Some(existing),
+                    None => Some(c.signer.sign(receipt)?),
+                },
+                None => None,
+            };
+            let kid = signed.as_ref().and_then(|s| s.kid.clone());
+            let body = json!({
+                "state": view.state,
+                "request": view.request,
+                "attempts": view.attempts,
+                "signed": signed,
+            });
+            Ok((body, kid))
+        })
+    })
+    .await?;
+    let mut response = Json(body).into_response();
+    if let Some(value) = kid.as_deref().and_then(|k| HeaderValue::from_str(k).ok()) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(SIGNATURE_KID_HEADER), value);
+    }
+    Ok(response)
+}
+
+async fn claim(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
+    run_blocking(cfg, move |c| {
+        c.queue.transact(|q: &mut QueueState| {
+            let Some(lease) = q.claim(
+                &c.worker_id,
+                std::slice::from_ref(&c.cap),
+                now(),
+                c.lease_ttl_secs,
+            )?
+            else {
+                return Ok(Value::Null);
+            };
+            let job = q.status(&lease.request_id)?.request;
+            Ok(json!({ "request": job, "lease": lease }))
+        })
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Renew {
+    request_id: String,
+    lease_id: String,
+}
+
+async fn renew(State(cfg): State<App>, Json(r): Json<Renew>) -> Result<Json<Value>, ApiError> {
+    run_blocking(cfg, move |c| {
+        c.queue.transact(|q| {
+            let ttl = c.lease_ttl_secs;
+            let lease = q.renew(&r.request_id, &r.lease_id, &c.worker_id, now(), ttl)?;
+            serde_json::to_value(lease)
+                .map_err(|e| QueueError::Io(format!("serialize renew result: {e}")))
+        })
+    })
+    .await
+    .map(Json)
+}
+
+async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json<Value>, ApiError> {
+    if r.validate().is_err() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_receipt"));
+    }
+    if r.worker_id != cfg.worker_id
+        || r.capability != cfg.cap
+        || r.environment_id != cfg.environment
+    {
+        return Err(ApiError::new(Code::FORBIDDEN, "scope_mismatch"));
+    }
+    run_blocking(cfg, move |c| {
+        c.queue.transact(|q| {
+            let policy = TrustPolicy::with_trusted_executor(&c.worker_id)?;
+            let result = q.complete(r, &policy, now())?;
+            match &result {
+                CompleteResult::Completed { receipt } => {
+                    let signed = c.signer.sign(receipt)?;
+                    c.signer.store_overwrite(&receipt.request_id, &signed)?;
+                }
+                CompleteResult::Replayed { receipt } => {
+                    if c.signer.load(&receipt.request_id, receipt)?.is_none() {
+                        let signed = c.signer.sign(receipt)?;
+                        c.signer.store_overwrite(&receipt.request_id, &signed)?;
+                    }
+                }
+                CompleteResult::Requeued { .. } => {}
+            }
+            serde_json::to_value(&result)
+                .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))
+        })
+    })
+    .await
+    .map(Json)
+}
+
+pub fn build_router(cfg: App) -> Router {
+    let v1 = Router::new()
+        .route("/v1/enqueue", post(enqueue))
+        .route("/v1/status", post(status))
+        .route("/v1/claim", post(claim))
+        .route("/v1/complete", post(complete))
+        .route("/v1/renew", post(renew))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(cfg.clone(), auth))
+        .with_state(cfg);
+
+    Router::new().route("/healthz", get(healthz)).merge(v1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signing::SIGNING_DOMAIN;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Method,
+    };
+    use hmac::{Hmac, Mac};
+    use std::path::Path;
+    use tower::ServiceExt;
+
+    const HOST_TOKEN: &str = "host-token-0123456789abcdef0123456789";
+    const WORKER_TOKEN: &str = "worker-token-0123456789abcdef01234567";
+    const KEY_V1: &str = "receipt-key-v1-0123456789abcdef012345";
+    const KEY_V2: &str = "receipt-key-v2-fedcba9876543210fedcba";
+
+    fn test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
+        let kid = kid.map(ToOwned::to_owned);
+        let signer = ReceiptSigner::new(dir, key.as_bytes().to_vec(), kid).unwrap();
+        Arc::new(Config {
+            queue: QueueStore::in_state_dir(dir),
+            signer,
+            host: Sha256::digest(HOST_TOKEN).into(),
+            worker: Sha256::digest(WORKER_TOKEN).into(),
+            worker_id: "worker-1".into(),
+            cap: "lean4:l1".into(),
+            environment: "lean436".into(),
+            lease_ttl_secs: 120,
+            slots: Arc::new(Semaphore::new(8)),
+        })
+    }
+
+    fn sample_job(request_id: &str, digest_ch: char) -> Value {
+        json!({
+            "schema_version": 1,
+            "request_id": request_id,
+            "project_id": "alpha",
+            "bench_id": "lean4-proof",
+            "manifest_version": "0.1.0",
+            "work_id": "w-1",
+            "work_version": 1,
+            "delivery_id": "d-1",
+            "capability": "lean4:l1",
+            "environment_id": "lean436",
+            "content_sha256": digest_ch.to_string().repeat(64),
+        })
+    }
+
+    fn kid_header(headers: &axum::http::HeaderMap) -> Option<&str> {
+        headers.get(SIGNATURE_KID_HEADER).and_then(|v| v.to_str().ok())
+    }
+
+    async fn send_json(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (Code, axum::http::HeaderMap, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = match body {
+            Some(val) => builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(val.to_string()))
+                .unwrap(),
+            None => builder.body(Body::empty()).unwrap(),
+        };
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, json)
+    }
+
+    #[tokio::test]
+    async fn healthz_is_unauthenticated_and_ignores_queue_lock() {
+        let td = tempfile::tempdir().unwrap();
+        std::fs::write(td.path().join("queue.json.lock"), "pid=999999\n").unwrap();
+        let router = build_router(test_app(td.path(), KEY_V1, None));
+        let (code, _, body) = send_json(&router, Method::GET, "/healthz", None, None).await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(body, json!({ "ok": true }));
+    }
+
+    #[tokio::test]
+    async fn queue_error_http_status_mapping_distinguishes_400_404_409_500_503() {
+        assert_eq!(
+            map_queue_error(&QueueError::Protocol("bad".into())).status,
+            Code::BAD_REQUEST
+        );
+        assert_eq!(
+            map_queue_error(&QueueError::UnknownJob("x".into())).status,
+            Code::NOT_FOUND
+        );
+        assert_eq!(
+            map_queue_error(&QueueError::RequestConflict("x".into())).status,
+            Code::CONFLICT
+        );
+        assert_eq!(
+            map_queue_error(&QueueError::StaleLease("x".into())).status,
+            Code::CONFLICT
+        );
+        assert_eq!(
+            map_queue_error(&QueueError::ReceiptConflict("x".into())).status,
+            Code::CONFLICT
+        );
+        assert_eq!(
+            map_queue_error(&QueueError::LockTimeout("/secret/path".into())).status,
+            Code::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            map_queue_error(&QueueError::Io("/secret/path".into())).status,
+            Code::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            map_queue_error(&QueueError::CorruptState("/secret/path".into())).status,
+            Code::INTERNAL_SERVER_ERROR
+        );
+
+        let td = tempfile::tempdir().unwrap();
+        let router = build_router(test_app(td.path(), KEY_V1, None));
+
+        // 400 Bad Request on invalid request_id / invalid request payload / invalid lease_id
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({ "request_id": "../bad" })),
+        )
+        .await;
+        assert_eq!(code, Code::BAD_REQUEST);
+
+        let mut invalid_job = sample_job("job-invalid", 'a');
+        invalid_job["content_sha256"] = json!("NOT-HEX");
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(invalid_job),
+        )
+        .await;
+        assert_eq!(code, Code::BAD_REQUEST);
+
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/renew",
+            Some(WORKER_TOKEN),
+            Some(json!({ "request_id": "job-1", "lease_id": "not-a-lease" })),
+        )
+        .await;
+        assert_eq!(code, Code::BAD_REQUEST);
+
+        // 404 Not Found on unknown request_id
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({ "request_id": "missing-job" })),
+        )
+        .await;
+        assert_eq!(code, Code::NOT_FOUND);
+
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/renew",
+            Some(WORKER_TOKEN),
+            Some(json!({
+                "request_id": "missing-job",
+                "lease_id": "lease-0000000000000001"
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::NOT_FOUND);
+
+        // 409 Conflict on duplicate request_id with different bindings and stale lease
+        let job_a = sample_job("job-1", 'a');
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(job_a),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+
+        let job_b = sample_job("job-1", 'b');
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(job_b),
+        )
+        .await;
+        assert_eq!(code, Code::CONFLICT);
+
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/renew",
+            Some(WORKER_TOKEN),
+            Some(json!({
+                "request_id": "job-1",
+                "lease_id": "lease-0000000000000001"
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::CONFLICT);
+
+        // 500 Internal Server Error on corrupt queue.json, redacting internal filesystem paths
+        std::fs::write(td.path().join("queue.json"), b"{corrupt").unwrap();
+        let (code, _, body) = send_json(
+            &router,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({ "request_id": "job-1" })),
+        )
+        .await;
+        assert_eq!(code, Code::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+        assert!(!body.to_string().contains(&td.path().display().to_string()));
+    }
+
+    #[tokio::test]
+    async fn receipt_signing_persists_kid_and_survives_key_rotation() {
+        let td = tempfile::tempdir().unwrap();
+        let router_v1 = build_router(test_app(td.path(), KEY_V1, Some("key-v1")));
+
+        let job1 = sample_job("rot-job-1", 'a');
+        let (code, _, _) = send_json(
+            &router_v1,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(job1.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+
+        let (code, _, claimed) =
+            send_json(&router_v1, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+        assert_eq!(code, Code::OK);
+        let lease = &claimed["lease"];
+
+        let mut receipt1 = job1.clone();
+        receipt1.as_object_mut().unwrap().extend(
+            json!({
+                "lease_id": lease["lease_id"],
+                "worker_id": "worker-1",
+                "epoch": lease["epoch"],
+                "attempt": lease["attempt"],
+                "outcome": "passed",
+                "trusted": true,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let (code, _, _) = send_json(
+            &router_v1,
+            Method::POST,
+            "/v1/complete",
+            Some(WORKER_TOKEN),
+            Some(receipt1),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+
+        let (code, headers1, view1) = send_json(
+            &router_v1,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({ "request_id": "rot-job-1" })),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(kid_header(&headers1), Some("key-v1"));
+        assert_eq!(view1["signed"]["kid"], "key-v1");
+        let payload1 = view1["signed"]["payload"].as_str().unwrap();
+        let mac1_hex = view1["signed"]["mac"].as_str().unwrap();
+        let mut expected_mac = Hmac::<Sha256>::new_from_slice(KEY_V1.as_bytes()).unwrap();
+        expected_mac.update(SIGNING_DOMAIN);
+        expected_mac.update(payload1.as_bytes());
+        assert_eq!(hex::encode(expected_mac.finalize().into_bytes()), mac1_hex);
+
+        // Rotate receipt signing key + kid; historical receipt must keep original signature/kid.
+        let router_v2 = build_router(test_app(td.path(), KEY_V2, Some("key-v2")));
+        let (code, headers_after, view_after) = send_json(
+            &router_v2,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({ "request_id": "rot-job-1" })),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(view_after, view1);
+        assert_eq!(kid_header(&headers_after), Some("key-v1"));
+
+        // New completions use key-v2.
+        let job2 = sample_job("rot-job-2", 'b');
+        let (code, _, _) = send_json(
+            &router_v2,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(job2.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        let (code, _, claimed2) =
+            send_json(&router_v2, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+        assert_eq!(code, Code::OK);
+        let lease2 = &claimed2["lease"];
+        let mut receipt2 = job2;
+        receipt2.as_object_mut().unwrap().extend(
+            json!({
+                "lease_id": lease2["lease_id"],
+                "worker_id": "worker-1",
+                "epoch": lease2["epoch"],
+                "attempt": lease2["attempt"],
+                "outcome": "passed",
+                "trusted": true,
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let (code, _, _) = send_json(
+            &router_v2,
+            Method::POST,
+            "/v1/complete",
+            Some(WORKER_TOKEN),
+            Some(receipt2),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        let (code, headers2, view2) = send_json(
+            &router_v2,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({ "request_id": "rot-job-2" })),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(view2["signed"]["kid"], "key-v2");
+        assert_eq!(kid_header(&headers2), Some("key-v2"));
+        let mut expected_mac2 = Hmac::<Sha256>::new_from_slice(KEY_V2.as_bytes()).unwrap();
+        expected_mac2.update(SIGNING_DOMAIN);
+        expected_mac2.update(view2["signed"]["payload"].as_str().unwrap().as_bytes());
+        assert_eq!(
+            hex::encode(expected_mac2.finalize().into_bytes()),
+            view2["signed"]["mac"].as_str().unwrap()
+        );
+
+        // Tampered sidecar fails closed with 500 Internal Server Error.
+        let sidecar = td
+            .path()
+            .join("signed_receipts")
+            .join(format!("{}.json", hex::encode(Sha256::digest(b"rot-job-1"))));
+        std::fs::write(&sidecar, b"{\"payload\":\"{}\",\"mac\":\"00\"}\n").unwrap();
+        let (code, _, body) = send_json(
+            &router_v2,
+            Method::POST,
+            "/v1/status",
+            Some(HOST_TOKEN),
+            Some(json!({ "request_id": "rot-job-1" })),
+        )
+        .await;
+        assert_eq!(code, Code::INTERNAL_SERVER_ERROR);
+        assert_eq!(body, json!({ "error": "internal_error" }));
+    }
+}

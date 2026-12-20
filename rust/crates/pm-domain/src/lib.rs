@@ -1,4 +1,4 @@
-pub mod goldbach_gap;
+pub mod lean_guard;
 mod hardware;
 mod queue;
 mod verifier;

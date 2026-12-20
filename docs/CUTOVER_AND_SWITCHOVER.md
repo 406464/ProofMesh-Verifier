@@ -14,29 +14,34 @@
 1. **停写并记录在途状态**：暂停主仓派发新的验证任务，等待在途任务完成或导出未决任务 ID 列表留存对账。
 2. **构建并启动独立 `pm-verifier-server`**：
    ```sh
-   cargo build --locked --release --bins
+   cargo build --locked --release -p pm-verifier-server --bin pm-verifier-server -p pm-worker --bin pm-worker
    install -d -m 0700 /var/lib/pm-verifier/lean4-l1
    PM_VERIFY_BIND=127.0.0.1:8791 \
    PM_VERIFY_STATE=/var/lib/pm-verifier/lean4-l1 \
    PM_VERIFY_WORKER_ID=verifier-lean4-01 \
    PM_VERIFY_CAPABILITY=lean4:l1 \
    PM_VERIFY_ENVIRONMENT=lean436 \
+   PM_VERIFY_RECEIPT_KEY_ID=key-2026-12 \
    PM_VERIFY_SUBMIT_TOKEN=... \
    PM_VERIFY_WORKER_TOKEN=... \
    PM_VERIFY_RECEIPT_KEY=... \
    ./target/release/pm-verifier-server
    ```
-   - 默认仅绑定 `127.0.0.1:8791`；如需跨机访问，必须置于 HTTPS/TLS 反向代理之后，禁止直接暴露明文端口。
+   - 默认仅绑定 `127.0.0.1:8791`，非回环地址默认拒绝启动；如需经 HTTPS/TLS 反向代理跨机访问，必须显式设置 `PM_VERIFY_ALLOW_NON_LOOPBACK=1` 且严禁直接暴露明文端口。
+   - 探活使用免鉴权 `GET /healthz`（返回 `200 {"ok":true}`，不争抢队列锁），停机发送 `SIGTERM`/`SIGINT` 触发优雅退出；已签发回执在完成时持久化落盘，轮换 `PM_VERIFY_RECEIPT_KEY` 与 `PM_VERIFY_RECEIPT_KEY_ID` 不影响既有回执验签。
    - 若同时承载外部实验能力（如 `lab725:holdout-check`），使用**独立的状态目录、独立端口与独立密钥**启动第二个 `pm-verifier-server` 实例，绝不混用 `lean4:l1` 的 `PM_VERIFY_WORKER_TOKEN` 与 `PM_VERIFY_RECEIPT_KEY`。
 3. **Worker 换端（Lean 4 或外部实验 Runner）**：
    - 将管理员审计后的本地预置计划 JSON 写入绝对路径目录 `PM_VERIFY_PLANS`（文件名为 `sha256(request_id).json`，目录对非管理员只读）。
-   - 启动单次消费：
+   - 启动单次消费（`--service-once`）或常驻轮询（`--service`，自动周期性 `/v1/renew` 续租并响应 `SIGTERM`/`SIGINT` 优雅退出）：
      ```sh
      PM_VERIFY_URL=http://127.0.0.1:8791 \
      PM_VERIFY_PLANS=/var/lib/pm-verifier/plans \
      PM_VERIFY_WORKER_ID=verifier-lean4-01 \
+     PM_VERIFY_CAPABILITY=lean4:l1 \
+     PM_VERIFY_ENVIRONMENT=lean436 \
+     PM_VERIFY_POLL_MS=1000 \
      PM_VERIFY_WORKER_TOKEN=... \
-     /opt/proofmesh/pm-worker --service-once
+     /opt/proofmesh/pm-worker --service
      ```
    - **信任边界红线**：非 `lean4:*` 能力（如 `lab725:holdout-check`）的 Runner 计划在 `pm-worker` 端拒绝执行 `lean4:*` 请求，且主仓 `verifier-shadow receipt` 仅在 `capability == "lean4:l1"` 且 HMAC-SHA256 验签与 11 项字段全量一致时输出 `verification_status: "verified"`。
 
