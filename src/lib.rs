@@ -4,6 +4,7 @@
 //! Offline mode never issues a passing verdict; trusted verdicts require an
 //! explicit process-local [`queue::TrustPolicy`] that is never persisted.
 
+pub mod http;
 pub mod protocol;
 pub mod queue;
 

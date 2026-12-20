@@ -1,8 +1,10 @@
+use pm_verifier_contract::http::{ClockMode, ServerConfig};
 use pm_verifier_contract::protocol::{Receipt, Request, MAX_PREVIEW_BYTES};
 use pm_verifier_contract::queue::{QueueStore, TrustPolicy};
 use serde_json::json;
 use std::env;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -291,6 +293,125 @@ fn run_status(args: &[String]) -> Result<String, String> {
     serde_json::to_string(&view).map_err(|err| format!("serialize output failed: {err}"))
 }
 
+fn run_serve(args: &[String]) -> Result<String, String> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut bind: Option<String> = None;
+    let mut max_attempts: Option<u32> = None;
+    let mut logical_clock = false;
+    let mut wall_clock = false;
+    let mut clock_start: Option<u64> = None;
+    let mut allow_client_clock = false;
+    let mut trusted_executor: Option<String> = None;
+    let mut offline_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                let v = take_value(args, &mut i, "--state-dir")?;
+                set_once(&mut state_dir, PathBuf::from(v), "--state-dir")?;
+            }
+            "--bind" => {
+                let v = take_value(args, &mut i, "--bind")?;
+                set_once(&mut bind, v, "--bind")?;
+            }
+            "--max-attempts" => {
+                let v = parse_u32_flag(args, &mut i, "--max-attempts")?;
+                set_once(&mut max_attempts, v, "--max-attempts")?;
+            }
+            "--logical-clock" => {
+                if logical_clock {
+                    return Err("duplicate flag --logical-clock".to_string());
+                }
+                if wall_clock {
+                    return Err(
+                        "--logical-clock and --wall-clock are mutually exclusive".to_string()
+                    );
+                }
+                logical_clock = true;
+            }
+            "--wall-clock" => {
+                if wall_clock {
+                    return Err("duplicate flag --wall-clock".to_string());
+                }
+                if logical_clock {
+                    return Err(
+                        "--logical-clock and --wall-clock are mutually exclusive".to_string()
+                    );
+                }
+                wall_clock = true;
+            }
+            "--clock-start" => {
+                let v = parse_u64_flag(args, &mut i, "--clock-start")?;
+                set_once(&mut clock_start, v, "--clock-start")?;
+            }
+            "--allow-client-clock" => {
+                if allow_client_clock {
+                    return Err("duplicate flag --allow-client-clock".to_string());
+                }
+                allow_client_clock = true;
+            }
+            "--trusted-executor" => {
+                let v = take_value(args, &mut i, "--trusted-executor")?;
+                set_once(&mut trusted_executor, v, "--trusted-executor")?;
+            }
+            "--offline-only" => {
+                if offline_only {
+                    return Err("duplicate flag --offline-only".to_string());
+                }
+                offline_only = true;
+            }
+            other => return Err(format!("unknown or unexpected argument '{other}'")),
+        }
+        i += 1;
+    }
+    if offline_only && trusted_executor.is_some() {
+        return Err("--offline-only and --trusted-executor are mutually exclusive".to_string());
+    }
+    let clock = if logical_clock {
+        ClockMode::Logical {
+            start: clock_start.unwrap_or(0),
+        }
+    } else {
+        if clock_start.is_some() {
+            return Err("--clock-start requires --logical-clock".to_string());
+        }
+        ClockMode::Wall
+    };
+    let dir = state_dir.ok_or_else(|| "missing required --state-dir".to_string())?;
+    let bind_addr = bind.unwrap_or_else(|| "127.0.0.1:8787".to_string());
+    let listener =
+        TcpListener::bind(&bind_addr).map_err(|err| format!("bind {bind_addr} failed: {err}"))?;
+    let config = ServerConfig {
+        max_attempts,
+        trusted_executor: if offline_only { None } else { trusted_executor },
+        clock,
+        allow_client_clock,
+    };
+    let mode = if config.trusted_executor.is_some() {
+        "controlled"
+    } else {
+        "offline_only"
+    };
+    let clock_name = match config.clock {
+        ClockMode::Wall => "wall",
+        ClockMode::Logical { .. } => "logical",
+    };
+    let handle =
+        pm_verifier_contract::http::spawn(listener, dir, config).map_err(|e| e.to_string())?;
+    let line = json!({
+        "status": "listening",
+        "addr": handle.addr.to_string(),
+        "mode": mode,
+        "clock": clock_name,
+    });
+    println!("{line}");
+    io::stdout()
+        .flush()
+        .map_err(|err| format!("flush stdout failed: {err}"))?;
+    handle.wait();
+    Err("serve stopped".to_string())
+}
+
 fn dispatch(args: &[String]) -> Result<String, String> {
     if args.is_empty() {
         return run_preview();
@@ -308,6 +429,7 @@ fn dispatch(args: &[String]) -> Result<String, String> {
         "reap" => run_reap(&args[1..]),
         "complete" => run_complete(&args[1..]),
         "status" => run_status(&args[1..]),
+        "serve" => run_serve(&args[1..]),
         other => Err(format!("unknown command '{other}'")),
     }
 }

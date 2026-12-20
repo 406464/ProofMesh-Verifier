@@ -1,0 +1,727 @@
+use pm_verifier_contract::http::{spawn, ClockMode, ServerConfig, ServerHandle};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const BIN: &str = env!("CARGO_BIN_EXE_pm-verifier-contract");
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pm-verifier-http-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn start(path: &Path, config: ServerConfig) -> (SocketAddr, ServerHandle) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let handle = spawn(listener, path.to_path_buf(), config).expect("spawn verifier service");
+    (handle.addr, handle)
+}
+
+fn parse_response(raw: &[u8]) -> (u16, Value) {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "HTTP response missing header terminator: {:?}",
+                String::from_utf8_lossy(raw)
+            )
+        });
+    let head = std::str::from_utf8(&raw[..split]).expect("UTF-8 response headers");
+    let status_line = head.lines().next().unwrap_or_default();
+    let status: u16 = status_line
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("bad HTTP status line: {status_line:?}"));
+    let body = &raw[split + 4..];
+    let value: Value = serde_json::from_slice(body).unwrap_or_else(|err| {
+        panic!(
+            "response body is not JSON ({err}): {:?}",
+            String::from_utf8_lossy(body)
+        )
+    });
+    (status, value)
+}
+
+fn send_raw(addr: SocketAddr, raw: &[u8]) -> (u16, Value) {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("set write timeout");
+    stream.write_all(raw).expect("write raw request");
+    stream.flush().expect("flush request");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).expect("read response");
+    parse_response(&response)
+}
+
+fn call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Value) {
+    let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(body) = body {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    let mut raw = head.into_bytes();
+    if let Some(body) = body {
+        raw.extend_from_slice(body);
+    }
+    send_raw(addr, &raw)
+}
+
+fn get(addr: SocketAddr, path: &str) -> (u16, Value) {
+    call(addr, "GET", path, None, &[])
+}
+
+fn post(addr: SocketAddr, path: &str, body: &Value) -> (u16, Value) {
+    let bytes = serde_json::to_vec(body).expect("serialize body");
+    call(addr, "POST", path, Some(&bytes), &[])
+}
+
+fn post_at(addr: SocketAddr, path: &str, body: &Value, now: u64) -> (u16, Value) {
+    let bytes = serde_json::to_vec(body).expect("serialize body");
+    let now = now.to_string();
+    call(
+        addr,
+        "POST",
+        path,
+        Some(&bytes),
+        &[("X-Verifier-Now", now.as_str())],
+    )
+}
+
+fn request_json(request_id: &str, capability: &str) -> Value {
+    json!({
+        "schema_version": 1,
+        "request_id": request_id,
+        "project_id": "alpha",
+        "bench_id": "lean4-proof",
+        "manifest_version": "0.1.0",
+        "work_id": format!("work-{request_id}"),
+        "work_version": 1,
+        "delivery_id": format!("del-{request_id}"),
+        "capability": capability,
+        "environment_id": "env-v1",
+        "content_sha256": "c".repeat(64),
+    })
+}
+
+fn receipt_for(request: &Value, lease: &Value, outcome: &str, trusted: bool) -> Value {
+    let mut receipt = request.clone();
+    let object = receipt.as_object_mut().expect("request object");
+    object.insert("lease_id".into(), lease["lease_id"].clone());
+    object.insert("worker_id".into(), lease["worker_id"].clone());
+    object.insert("epoch".into(), lease["epoch"].clone());
+    object.insert("attempt".into(), lease["attempt"].clone());
+    object.insert("outcome".into(), json!(outcome));
+    object.insert("failure_class".into(), Value::Null);
+    object.insert("trusted".into(), json!(trusted));
+    receipt
+}
+
+fn assert_no_leftover_temps(dir: &Path) {
+    for entry in fs::read_dir(dir).expect("read state dir") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .to_string();
+        assert!(!name.contains(".tmp-"), "leftover temp file: {name}");
+        assert!(!name.ends_with(".lock"), "leftover lock file: {name}");
+    }
+}
+
+#[test]
+fn http_offline_roundtrip_enforces_replay_binding_and_receipts() {
+    let dir = TempDir::new("offline");
+    let config = ServerConfig {
+        clock: ClockMode::Logical { start: 100 },
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, config);
+
+    let (status, health) = get(addr, "/healthz");
+    assert_eq!(status, 200);
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["schema_version"], 1);
+    assert_eq!(health["mode"], "offline_only");
+    assert_eq!(health["clock"], "logical");
+
+    let request = request_json("job-1", "lean4:l1-glue");
+    let (status, enqueued) = post(addr, "/v1/jobs", &request);
+    assert_eq!(status, 200);
+    assert_eq!(enqueued["status"], "enqueued");
+    assert_eq!(enqueued["request_id"], "job-1");
+    assert_eq!(enqueued["enqueue_seq"], 1);
+
+    let (status, replayed) = post(addr, "/v1/jobs", &request);
+    assert_eq!(status, 200);
+    assert_eq!(replayed["status"], "replayed");
+    assert_eq!(replayed["enqueue_seq"], 1);
+
+    let mut conflicting = request.clone();
+    conflicting["content_sha256"] = json!("d".repeat(64));
+    let (status, conflict) = post(addr, "/v1/jobs", &conflicting);
+    assert_eq!(status, 409);
+    assert_eq!(conflict["code"], "request_conflict");
+
+    let (status, view) = get(addr, "/v1/jobs/job-1");
+    assert_eq!(status, 200);
+    assert_eq!(view["state"], "queued");
+    assert_eq!(view["attempts"], 0);
+    assert_eq!(view["max_attempts"], 3);
+    assert_eq!(view["active_lease"], Value::Null);
+    assert_eq!(view["attempt_history"], json!([]));
+    assert_eq!(view["receipt"], Value::Null);
+    assert_eq!(view["request"], request);
+
+    let claim_body = json!({"worker_id": "worker-a", "ttl": 30, "capabilities": ["lean4:l1-glue"]});
+    let (status, claimed) = post(addr, "/v1/claims", &claim_body);
+    assert_eq!(status, 200);
+    assert_eq!(claimed["status"], "claimed");
+    let lease = claimed["lease"].clone();
+    assert_eq!(lease["request_id"], "job-1");
+    assert_eq!(lease["worker_id"], "worker-a");
+    assert_eq!(lease["epoch"], 1);
+    assert_eq!(lease["attempt"], 1);
+    let lease_id = lease["lease_id"].as_str().expect("lease id").to_string();
+    assert!(lease_id.starts_with("lease-"), "{lease_id}");
+    assert_eq!(lease_id.len(), 22);
+    assert_eq!(
+        lease["expires_at"].as_u64().unwrap() - lease["acquired_at"].as_u64().unwrap(),
+        30
+    );
+
+    let (status, empty) = post(
+        addr,
+        "/v1/claims",
+        &json!({"worker_id": "worker-b", "ttl": 30, "capabilities": ["lab725:holdout-check"]}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(empty["status"], "empty");
+    assert_eq!(empty["lease"], Value::Null);
+
+    let (status, view) = get(addr, "/v1/jobs/job-1");
+    assert_eq!(status, 200);
+    assert_eq!(view["state"], "leased");
+    assert_eq!(view["active_lease"], lease);
+
+    let (status, stale) = post(
+        addr,
+        "/v1/leases/renew",
+        &json!({"request_id": "job-1", "lease_id": lease_id, "worker_id": "worker-b", "ttl": 30}),
+    );
+    assert_eq!(status, 409);
+    assert_eq!(stale["code"], "stale_lease");
+
+    let (status, renewed) = post(
+        addr,
+        "/v1/leases/renew",
+        &json!({"request_id": "job-1", "lease_id": lease_id, "worker_id": "worker-a", "ttl": 30}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(renewed["status"], "renewed");
+    assert_eq!(renewed["lease"]["lease_id"], lease_id);
+    assert_eq!(renewed["lease"]["epoch"], 1);
+
+    let receipt = receipt_for(&request, &lease, "not_run", false);
+    let (status, completed) = post(addr, "/v1/receipts", &receipt);
+    assert_eq!(status, 200);
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["receipt"]["outcome"], "not_run");
+    assert_eq!(completed["receipt"]["request_id"], "job-1");
+
+    let (status, replay) = post(addr, "/v1/receipts", &receipt);
+    assert_eq!(status, 200);
+    assert_eq!(replay["status"], "replayed");
+    assert_eq!(replay["receipt"], completed["receipt"]);
+
+    let mut changed = receipt.clone();
+    changed["detail"] = json!("different diagnostic");
+    let (status, conflict) = post(addr, "/v1/receipts", &changed);
+    assert_eq!(status, 409);
+    assert_eq!(conflict["code"], "receipt_conflict");
+
+    let (status, view) = get(addr, "/v1/jobs/job-1");
+    assert_eq!(status, 200);
+    assert_eq!(view["state"], "completed");
+    assert_eq!(view["receipt"]["outcome"], "not_run");
+    assert_eq!(view["attempt_history"].as_array().unwrap().len(), 1);
+    assert_eq!(view["active_lease"], Value::Null);
+
+    // A second job must reject a forged passing verdict while staying leased.
+    let request2 = request_json("job-2", "lean4:l1-glue");
+    assert_eq!(post(addr, "/v1/jobs", &request2).0, 200);
+    let (status, claimed2) = post(addr, "/v1/claims", &claim_body);
+    assert_eq!(status, 200);
+    assert_eq!(claimed2["status"], "claimed");
+    let lease2 = claimed2["lease"].clone();
+    assert_eq!(lease2["request_id"], "job-2");
+    let forged_pass = receipt_for(&request2, &lease2, "passed", true);
+    let (status, rejected) = post(addr, "/v1/receipts", &forged_pass);
+    assert_eq!(status, 403);
+    assert_eq!(rejected["code"], "untrusted_verdict");
+    let mut forged_failed = receipt_for(&request2, &lease2, "failed", true);
+    forged_failed["failure_class"] = json!("proof_rejected");
+    let (status, rejected) = post(addr, "/v1/receipts", &forged_failed);
+    assert_eq!(status, 403);
+    assert_eq!(rejected["code"], "untrusted_verdict");
+    let (status, view2) = get(addr, "/v1/jobs/job-2");
+    assert_eq!(status, 200);
+    assert_eq!(view2["state"], "leased");
+    assert_eq!(view2["receipt"], Value::Null);
+
+    let on_disk = fs::read_to_string(dir.path.join("queue.json")).expect("queue.json");
+    assert!(
+        !on_disk.contains("trusted_executor"),
+        "trust config leaked to queue.json"
+    );
+    server.shutdown();
+    assert_no_leftover_temps(&dir.path);
+}
+
+#[test]
+fn trust_is_process_local_and_restart_stays_offline_by_default() {
+    let dir = TempDir::new("trust");
+    let offline = ServerConfig {
+        clock: ClockMode::Logical { start: 10 },
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, offline);
+    let request = request_json("job-trust", "lean4:l1");
+    assert_eq!(post(addr, "/v1/jobs", &request).0, 200);
+    let claim_body = json!({"worker_id": "worker-a", "ttl": 1000, "capabilities": ["lean4:l1"]});
+    let (status, claimed) = post(addr, "/v1/claims", &claim_body);
+    assert_eq!(status, 200);
+    let lease = claimed["lease"].clone();
+    let passed = receipt_for(&request, &lease, "passed", true);
+    let (status, rejected) = post(addr, "/v1/receipts", &passed);
+    assert_eq!(status, 403);
+    assert_eq!(rejected["code"], "untrusted_verdict");
+    server.shutdown();
+
+    // Explicit process-local trusted executor may record a verdict...
+    let trusted = ServerConfig {
+        trusted_executor: Some("worker-a".into()),
+        clock: ClockMode::Logical { start: 100 },
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, trusted);
+    let (status, completed) = post(addr, "/v1/receipts", &passed);
+    assert_eq!(status, 200);
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["receipt"]["outcome"], "passed");
+    assert_eq!(completed["receipt"]["trusted"], true);
+    server.shutdown();
+
+    // ...but that trust is never persisted: a fresh offline server rejects it.
+    let on_disk = fs::read_to_string(dir.path.join("queue.json")).expect("queue.json");
+    assert!(!on_disk.contains("trusted_executor"));
+    let offline_again = ServerConfig {
+        clock: ClockMode::Logical { start: 200 },
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, offline_again);
+    let request2 = request_json("job-trust-2", "lean4:l1");
+    assert_eq!(post(addr, "/v1/jobs", &request2).0, 200);
+    let (status, claimed2) = post(addr, "/v1/claims", &claim_body);
+    assert_eq!(status, 200);
+    let lease2 = claimed2["lease"].clone();
+    let passed2 = receipt_for(&request2, &lease2, "passed", true);
+    let (status, rejected) = post(addr, "/v1/receipts", &passed2);
+    assert_eq!(status, 403);
+    assert_eq!(rejected["code"], "untrusted_verdict");
+    server.shutdown();
+    assert_no_leftover_temps(&dir.path);
+}
+
+#[test]
+fn http_requeues_expired_leases_and_retries_infra_faults() {
+    let dir = TempDir::new("retry");
+    let config = ServerConfig {
+        max_attempts: Some(3),
+        clock: ClockMode::Logical { start: 0 },
+        allow_client_clock: true,
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, config);
+    let request = request_json("job-t", "lab725:holdout-check");
+    assert_eq!(post(addr, "/v1/jobs", &request).0, 200);
+
+    let claim_body =
+        json!({"worker_id": "w1", "ttl": 10, "capabilities": ["lab725:holdout-check"]});
+    let (status, claimed) = post_at(addr, "/v1/claims", &claim_body, 100);
+    assert_eq!(status, 200);
+    assert_eq!(claimed["status"], "claimed");
+    let lease1 = claimed["lease"].clone();
+    assert_eq!(lease1["acquired_at"], 100);
+    assert_eq!(lease1["expires_at"], 110);
+    assert_eq!(lease1["epoch"], 1);
+    assert_eq!(lease1["attempt"], 1);
+
+    let lease_id1 = lease1["lease_id"].as_str().unwrap().to_string();
+    let (status, renewed) = post_at(
+        addr,
+        "/v1/leases/renew",
+        &json!({"request_id": "job-t", "lease_id": lease_id1, "worker_id": "w1", "ttl": 10}),
+        105,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(renewed["lease"]["expires_at"], 115);
+
+    let (status, reaped) = post_at(addr, "/v1/reap", &json!({}), 115);
+    assert_eq!(status, 200);
+    assert_eq!(reaped["requeued"], json!(["job-t"]));
+    assert_eq!(reaped["exhausted"], json!([]));
+
+    let stale_receipt = receipt_for(&request, &lease1, "not_run", false);
+    let (status, stale) = post_at(addr, "/v1/receipts", &stale_receipt, 116);
+    assert_eq!(status, 409);
+    assert_eq!(stale["code"], "stale_lease");
+
+    let (status, claimed2) = post_at(addr, "/v1/claims", &claim_body, 120);
+    assert_eq!(status, 200);
+    let lease2 = claimed2["lease"].clone();
+    assert_eq!(lease2["epoch"], 2);
+    assert_eq!(lease2["attempt"], 2);
+    assert_ne!(lease2["lease_id"], lease1["lease_id"]);
+
+    let mut fault = receipt_for(&request, &lease2, "infra_fault", false);
+    fault["failure_class"] = json!("environment");
+    fault["detail"] = json!("worker image unavailable");
+    let (status, requeued) = post_at(addr, "/v1/receipts", &fault, 121);
+    assert_eq!(status, 200);
+    assert_eq!(requeued["status"], "requeued");
+    assert_eq!(requeued["request_id"], "job-t");
+    assert_eq!(requeued["attempt"], 2);
+    assert_eq!(requeued["remaining_attempts"], 1);
+    assert_eq!(requeued["failure_class"], "environment");
+
+    let (status, view) = get(addr, "/v1/jobs/job-t");
+    assert_eq!(status, 200);
+    assert_eq!(view["state"], "queued");
+    assert_eq!(view["attempts"], 2);
+    assert_eq!(view["active_lease"], Value::Null);
+    assert_eq!(view["receipt"], Value::Null);
+    assert_eq!(view["attempt_history"].as_array().unwrap().len(), 2);
+    assert_eq!(view["attempt_history"][0]["outcome"], "infra_fault");
+    assert_eq!(view["attempt_history"][0]["failure_class"], "timeout");
+    assert_eq!(view["attempt_history"][0]["detail"], "lease_expired");
+    assert_eq!(view["attempt_history"][1]["outcome"], "infra_fault");
+    assert_eq!(view["attempt_history"][1]["failure_class"], "environment");
+
+    let (status, claimed3) = post_at(addr, "/v1/claims", &claim_body, 130);
+    assert_eq!(status, 200);
+    let lease3 = claimed3["lease"].clone();
+    assert_eq!(lease3["epoch"], 3);
+    assert_eq!(lease3["attempt"], 3);
+    let (status, reaped) = post_at(addr, "/v1/reap", &json!({}), 141);
+    assert_eq!(status, 200);
+    assert_eq!(reaped["requeued"], json!([]));
+    assert_eq!(reaped["exhausted"], json!(["job-t"]));
+
+    let (status, view) = get(addr, "/v1/jobs/job-t");
+    assert_eq!(status, 200);
+    assert_eq!(view["state"], "exhausted");
+    assert_eq!(view["attempts"], 3);
+    assert_eq!(view["attempt_history"].as_array().unwrap().len(), 3);
+    assert_eq!(view["receipt"], Value::Null);
+
+    let (status, empty) = post_at(addr, "/v1/claims", &claim_body, 150);
+    assert_eq!(status, 200);
+    assert_eq!(empty["status"], "empty");
+
+    let (status, rollback) = post_at(addr, "/v1/reap", &json!({}), 140);
+    assert_eq!(status, 409);
+    assert_eq!(rollback["code"], "clock_rollback");
+
+    server.shutdown();
+    assert_no_leftover_temps(&dir.path);
+}
+
+#[test]
+fn http_rejects_malformed_requests_and_enforces_limits() {
+    let dir = TempDir::new("errors");
+    let config = ServerConfig {
+        clock: ClockMode::Logical { start: 0 },
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, config);
+
+    let (status, not_found) = get(addr, "/nope");
+    assert_eq!(status, 404);
+    assert_eq!(not_found["code"], "not_found");
+
+    let (status, bad_method) = get(addr, "/v1/jobs");
+    assert_eq!(status, 405);
+    assert_eq!(bad_method["code"], "method_not_allowed");
+
+    let (status, bad_method) = get(addr, "/v1/claims");
+    assert_eq!(status, 405);
+    assert_eq!(bad_method["code"], "method_not_allowed");
+
+    let (status, bad_method) = call(addr, "PUT", "/healthz", None, &[]);
+    assert_eq!(status, 405);
+    assert_eq!(bad_method["code"], "method_not_allowed");
+
+    let (status, bad_json) = call(addr, "POST", "/v1/jobs", Some(b"{"), &[]);
+    assert_eq!(status, 400);
+    assert_eq!(bad_json["code"], "invalid_json");
+
+    let mut extra = request_json("bad-extra", "lean4:l1");
+    extra["unexpected"] = json!(true);
+    let (status, bad_json) = post(addr, "/v1/jobs", &extra);
+    assert_eq!(status, 400);
+    assert_eq!(bad_json["code"], "invalid_json");
+
+    let (status, bad_json) = post(addr, "/v1/claims", &json!({"worker_id": "w1"}));
+    assert_eq!(status, 400);
+    assert_eq!(bad_json["code"], "invalid_json");
+
+    let request = request_json("clock-blocked", "lean4:l1");
+    let (status, blocked) = post_at(addr, "/v1/jobs", &request, 10);
+    assert_eq!(status, 400);
+    assert_eq!(blocked["code"], "client_clock_disabled");
+
+    let (status, query) = call(addr, "POST", "/v1/jobs?x=1", Some(b"{}"), &[]);
+    assert_eq!(status, 400);
+    assert_eq!(query["code"], "query_not_supported");
+
+    let (status, missing) = get(addr, "/v1/jobs/absent");
+    assert_eq!(status, 404);
+    assert_eq!(missing["code"], "unknown_job");
+
+    let (status, bad_id) = get(addr, "/v1/jobs/bad%2Fid");
+    assert_eq!(status, 400);
+    assert_eq!(bad_id["code"], "invalid_request_id");
+
+    // Oversized Content-Length is rejected from the headers alone (no body sent).
+    let oversized = format!(
+        "POST /v1/jobs HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        pm_verifier_contract::http::MAX_BODY_BYTES + 1
+    );
+    let (status, too_large) = send_raw(addr, oversized.as_bytes());
+    assert_eq!(status, 413);
+    assert_eq!(too_large["code"], "body_too_large");
+
+    let chunked = format!(
+        "POST /v1/jobs HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    let (status, unsupported) = send_raw(addr, chunked.as_bytes());
+    assert_eq!(status, 400);
+    assert_eq!(unsupported["code"], "transfer_encoding_unsupported");
+
+    let bad_length = format!(
+        "POST /v1/jobs HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: nan\r\n\r\n"
+    );
+    let (status, bad_http) = send_raw(addr, bad_length.as_bytes());
+    assert_eq!(status, 400);
+    assert_eq!(bad_http["code"], "invalid_http");
+
+    let malformed_line = format!("GET /healthz\r\nHost: {addr}\r\n\r\n");
+    let (status, bad_http) = send_raw(addr, malformed_line.as_bytes());
+    assert_eq!(status, 400);
+    assert_eq!(bad_http["code"], "invalid_http");
+
+    server.shutdown();
+    assert_no_leftover_temps(&dir.path);
+}
+
+#[test]
+fn http_concurrent_claims_are_exclusive() {
+    let dir = TempDir::new("concurrent");
+    let config = ServerConfig {
+        clock: ClockMode::Logical { start: 0 },
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, config);
+    for i in 0..4 {
+        let request = request_json(&format!("concurrent-{i}"), "lab725:holdout-check");
+        assert_eq!(post(addr, "/v1/jobs", &request).0, 200);
+    }
+
+    let mut workers = Vec::new();
+    for i in 0..8 {
+        workers.push(thread::spawn(move || {
+            post(
+                addr,
+                "/v1/claims",
+                &json!({
+                    "worker_id": format!("worker-{i}"),
+                    "ttl": 60,
+                    "capabilities": ["lab725:holdout-check"],
+                }),
+            )
+        }));
+    }
+    let mut claimed_jobs = BTreeSet::new();
+    let mut claimed_leases = BTreeSet::new();
+    let mut empty = 0usize;
+    for worker in workers {
+        let (status, value) = worker.join().expect("claim thread");
+        assert_eq!(status, 200, "unexpected response: {value}");
+        match value["status"].as_str() {
+            Some("claimed") => {
+                let request_id = value["lease"]["request_id"]
+                    .as_str()
+                    .expect("request id")
+                    .to_string();
+                let lease_id = value["lease"]["lease_id"]
+                    .as_str()
+                    .expect("lease id")
+                    .to_string();
+                assert!(claimed_jobs.insert(request_id), "duplicate claim");
+                assert!(claimed_leases.insert(lease_id), "duplicate lease id");
+            }
+            Some("empty") => {
+                assert_eq!(value["lease"], Value::Null);
+                empty += 1;
+            }
+            other => panic!("unexpected claim status: {other:?}"),
+        }
+    }
+    assert_eq!(claimed_jobs.len(), 4);
+    assert_eq!(claimed_leases.len(), 4);
+    assert_eq!(empty, 4);
+
+    for i in 0..4 {
+        let (status, view) = get(addr, &format!("/v1/jobs/concurrent-{i}"));
+        assert_eq!(status, 200);
+        assert_eq!(view["state"], "leased");
+        assert_eq!(view["attempts"], 1);
+        assert_eq!(view["active_lease"]["attempt"], 1);
+    }
+    server.shutdown();
+    assert_no_leftover_temps(&dir.path);
+}
+
+#[test]
+fn cli_serve_announces_ephemeral_addr_and_handles_requests() {
+    let dir = TempDir::new("cli-serve");
+    let state_dir = dir.path.to_str().unwrap();
+    let mut child = Command::new(BIN)
+        .args([
+            "serve",
+            "--state-dir",
+            state_dir,
+            "--bind",
+            "127.0.0.1:0",
+            "--logical-clock",
+            "--clock-start",
+            "100",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve");
+
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let result = reader.read_line(&mut line);
+        let _ = sender.send((result, line));
+    });
+    let (read_result, line) = receiver
+        .recv_timeout(Duration::from_secs(15))
+        .expect("serve did not announce its address");
+    read_result.expect("read serve stdout");
+    let announced: Value = serde_json::from_str(line.trim()).expect("serve announcement JSON");
+    assert_eq!(announced["status"], "listening");
+    assert_eq!(announced["mode"], "offline_only");
+    assert_eq!(announced["clock"], "logical");
+    let addr: SocketAddr = announced["addr"]
+        .as_str()
+        .expect("addr string")
+        .parse()
+        .expect("socket address");
+
+    let (status, health) = get(addr, "/healthz");
+    assert_eq!(status, 200);
+    assert_eq!(health["clock"], "logical");
+    assert_eq!(health["schema_version"], 1);
+
+    let request = request_json("cli-job", "lean4:l1-glue");
+    let (status, enqueued) = post(addr, "/v1/jobs", &request);
+    assert_eq!(status, 200);
+    assert_eq!(enqueued["status"], "enqueued");
+    let (status, claimed) = post(
+        addr,
+        "/v1/claims",
+        &json!({"worker_id": "w1", "ttl": 30, "capabilities": ["lean4:l1-glue"]}),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(claimed["status"], "claimed");
+    assert_eq!(claimed["lease"]["request_id"], "cli-job");
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Conflicting or incomplete serve flags fail before binding.
+    for args in [
+        vec![
+            "serve",
+            "--state-dir",
+            state_dir,
+            "--logical-clock",
+            "--wall-clock",
+        ],
+        vec![
+            "serve",
+            "--state-dir",
+            state_dir,
+            "--offline-only",
+            "--trusted-executor",
+            "w1",
+        ],
+        vec!["serve", "--state-dir", state_dir, "--clock-start", "5"],
+    ] {
+        let output = Command::new(BIN)
+            .args(&args)
+            .output()
+            .expect("run invalid serve");
+        assert!(!output.status.success(), "expected failure for {args:?}");
+        assert!(output.stdout.is_empty(), "unexpected stdout for {args:?}");
+        assert!(!output.stderr.is_empty(), "missing stderr for {args:?}");
+    }
+    assert_no_leftover_temps(&dir.path);
+}
