@@ -1,12 +1,15 @@
-use pm_verifier_contract::http::{ClockMode, ServerConfig};
+use pm_verifier_contract::http::{ClockMode, Role, ScopedToken, ServerConfig};
 use pm_verifier_contract::protocol::{Receipt, Request, MAX_PREVIEW_BYTES};
 use pm_verifier_contract::queue::{QueueStore, TrustPolicy};
 use serde_json::json;
 use std::env;
+use std::fs;
 use std::io::{self, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
 
 fn read_limited_stdin(limit: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -293,6 +296,97 @@ fn run_status(args: &[String]) -> Result<String, String> {
     serde_json::to_string(&view).map_err(|err| format!("serialize output failed: {err}"))
 }
 
+#[derive(Default)]
+struct TokenArgs {
+    all: Option<String>,
+    submit: Option<String>,
+    worker: Option<String>,
+    executor: Option<String>,
+    admin: Option<String>,
+    file: Option<String>,
+}
+
+fn env_token(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+fn load_token_file(path: &str) -> Result<Vec<ScopedToken>, String> {
+    let bytes = fs::read(path).map_err(|err| format!("read token file failed: {err}"))?;
+    if bytes.len() > 64 * 1024 {
+        return Err("token file exceeds 64 KiB".to_string());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "token file is not UTF-8".to_string())?;
+    let mut tokens = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (role, token) = match line.split_once('=') {
+            Some((role, token)) => (role.trim(), token.trim()),
+            None => ("all", line),
+        };
+        let entry = match role {
+            "all" => ScopedToken::all(token),
+            "submit" => ScopedToken::for_role(Role::Submit, token),
+            "worker" => ScopedToken::for_role(Role::Worker, token),
+            "executor" => ScopedToken::for_role(Role::Executor, token),
+            "admin" => ScopedToken::for_role(Role::Admin, token),
+            other => {
+                return Err(format!(
+                    "token file line {}: unknown role '{other}'",
+                    index + 1
+                ));
+            }
+        };
+        tokens.push(entry);
+    }
+    Ok(tokens)
+}
+
+fn build_tokens(args: &TokenArgs) -> Result<Vec<ScopedToken>, String> {
+    let mut tokens = Vec::new();
+    if let Some(token) = args
+        .all
+        .clone()
+        .or_else(|| env_token("PM_VERIFIER_AUTH_TOKEN"))
+    {
+        tokens.push(ScopedToken::all(token));
+    }
+    if let Some(token) = args
+        .submit
+        .clone()
+        .or_else(|| env_token("PM_VERIFIER_SUBMIT_TOKEN"))
+    {
+        tokens.push(ScopedToken::for_role(Role::Submit, token));
+    }
+    if let Some(token) = args
+        .worker
+        .clone()
+        .or_else(|| env_token("PM_VERIFIER_WORKER_TOKEN"))
+    {
+        tokens.push(ScopedToken::for_role(Role::Worker, token));
+    }
+    if let Some(token) = args
+        .executor
+        .clone()
+        .or_else(|| env_token("PM_VERIFIER_EXECUTOR_TOKEN"))
+    {
+        tokens.push(ScopedToken::for_role(Role::Executor, token));
+    }
+    if let Some(token) = args
+        .admin
+        .clone()
+        .or_else(|| env_token("PM_VERIFIER_ADMIN_TOKEN"))
+    {
+        tokens.push(ScopedToken::for_role(Role::Admin, token));
+    }
+    if let Some(path) = args.file.as_deref() {
+        tokens.extend(load_token_file(path)?);
+    }
+    Ok(tokens)
+}
+
 fn run_serve(args: &[String]) -> Result<String, String> {
     let mut state_dir: Option<PathBuf> = None;
     let mut bind: Option<String> = None;
@@ -303,6 +397,9 @@ fn run_serve(args: &[String]) -> Result<String, String> {
     let mut allow_client_clock = false;
     let mut trusted_executor: Option<String> = None;
     let mut offline_only = false;
+    let mut allow_anonymous_loopback = false;
+    let mut allow_non_loopback_bind = false;
+    let mut tokens = TokenArgs::default();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -360,6 +457,42 @@ fn run_serve(args: &[String]) -> Result<String, String> {
                 }
                 offline_only = true;
             }
+            "--allow-anonymous-loopback" => {
+                if allow_anonymous_loopback {
+                    return Err("duplicate flag --allow-anonymous-loopback".to_string());
+                }
+                allow_anonymous_loopback = true;
+            }
+            "--allow-non-loopback-bind" => {
+                if allow_non_loopback_bind {
+                    return Err("duplicate flag --allow-non-loopback-bind".to_string());
+                }
+                allow_non_loopback_bind = true;
+            }
+            "--auth-token" => {
+                let v = take_value(args, &mut i, "--auth-token")?;
+                set_once(&mut tokens.all, v, "--auth-token")?;
+            }
+            "--submit-token" => {
+                let v = take_value(args, &mut i, "--submit-token")?;
+                set_once(&mut tokens.submit, v, "--submit-token")?;
+            }
+            "--worker-token" => {
+                let v = take_value(args, &mut i, "--worker-token")?;
+                set_once(&mut tokens.worker, v, "--worker-token")?;
+            }
+            "--executor-token" => {
+                let v = take_value(args, &mut i, "--executor-token")?;
+                set_once(&mut tokens.executor, v, "--executor-token")?;
+            }
+            "--admin-token" => {
+                let v = take_value(args, &mut i, "--admin-token")?;
+                set_once(&mut tokens.admin, v, "--admin-token")?;
+            }
+            "--auth-token-file" => {
+                let v = take_value(args, &mut i, "--auth-token-file")?;
+                set_once(&mut tokens.file, v, "--auth-token-file")?;
+            }
             other => return Err(format!("unknown or unexpected argument '{other}'")),
         }
         i += 1;
@@ -378,14 +511,16 @@ fn run_serve(args: &[String]) -> Result<String, String> {
         ClockMode::Wall
     };
     let dir = state_dir.ok_or_else(|| "missing required --state-dir".to_string())?;
-    let bind_addr = bind.unwrap_or_else(|| "127.0.0.1:8787".to_string());
-    let listener =
-        TcpListener::bind(&bind_addr).map_err(|err| format!("bind {bind_addr} failed: {err}"))?;
+    let configured_tokens = build_tokens(&tokens)?;
     let config = ServerConfig {
         max_attempts,
         trusted_executor: if offline_only { None } else { trusted_executor },
         clock,
         allow_client_clock,
+        tokens: configured_tokens,
+        allow_anonymous_loopback,
+        allow_non_loopback_bind,
+        ..ServerConfig::default()
     };
     let mode = if config.trusted_executor.is_some() {
         "controlled"
@@ -396,6 +531,22 @@ fn run_serve(args: &[String]) -> Result<String, String> {
         ClockMode::Wall => "wall",
         ClockMode::Logical { .. } => "logical",
     };
+    let bind_request = bind.unwrap_or_else(|| "127.0.0.1:8787".to_string());
+    let resolved: Vec<SocketAddr> = bind_request
+        .to_socket_addrs()
+        .map_err(|err| format!("resolve bind address {bind_request} failed: {err}"))?
+        .collect();
+    let chosen = resolved
+        .iter()
+        .find(|addr| addr.ip().is_loopback())
+        .or_else(|| resolved.first())
+        .copied()
+        .ok_or_else(|| format!("bind address {bind_request} resolved to no socket address"))?;
+    // Validate config, auth/trust policy and existing queue state before binding.
+    pm_verifier_contract::http::validate_config(&dir, &config, chosen.ip().is_loopback())
+        .map_err(|err| err.to_string())?;
+    let listener =
+        TcpListener::bind(chosen).map_err(|err| format!("bind {chosen} failed: {err}"))?;
     let handle =
         pm_verifier_contract::http::spawn(listener, dir, config).map_err(|e| e.to_string())?;
     let line = json!({
@@ -408,8 +559,12 @@ fn run_serve(args: &[String]) -> Result<String, String> {
     io::stdout()
         .flush()
         .map_err(|err| format!("flush stdout failed: {err}"))?;
-    handle.wait();
-    Err("serve stopped".to_string())
+    signals::install();
+    while !signals::requested() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    handle.shutdown();
+    Ok(String::new())
 }
 
 fn dispatch(args: &[String]) -> Result<String, String> {
@@ -438,12 +593,61 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match dispatch(&args) {
         Ok(output) => {
-            println!("{output}");
+            if !output.is_empty() {
+                println!("{output}");
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
             eprintln!("{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(unix)]
+mod signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    extern "C" fn handle(_sig: i32) {
+        STOP.store(true, Ordering::SeqCst);
+    }
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    pub fn install() {
+        let handler: extern "C" fn(i32) = handle;
+        let address = handler as usize;
+        unsafe {
+            let _ = signal(2, address);
+            let _ = signal(15, address);
+        }
+    }
+    pub fn requested() -> bool {
+        STOP.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(windows)]
+mod signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STOP: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn handle(_ctrl: u32) -> i32 {
+        STOP.store(true, Ordering::SeqCst);
+        1
+    }
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    pub fn install() {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(handle), 1);
+        }
+    }
+    pub fn requested() -> bool {
+        STOP.load(Ordering::SeqCst)
     }
 }
