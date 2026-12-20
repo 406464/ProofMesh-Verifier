@@ -247,11 +247,14 @@ with tempfile.TemporaryDirectory() as td:
         PM_VERIFY_ENVIRONMENT="runner-v1",
         PM_VERIFY_LEASE_TTL_SECS="5",
     )
+    runner_heartbeat = root / "worker.heartbeat"
     worker_env = dict(
         PM_VERIFY_URL="http://" + addr,
         PM_VERIFY_PLANS=str(plans),
         PM_VERIFY_WORKER_TOKEN=execute,
         PM_VERIFY_WORKER_ID="runner-worker",
+        PM_VERIFY_RUNNER_ALLOWLIST=str(Path(sys.executable).resolve()),
+        PM_VERIFY_HEARTBEAT_FILE=str(runner_heartbeat),
     )
     proc = start(addr, server_env)
     daemon = subprocess.Popen(
@@ -322,6 +325,31 @@ with tempfile.TemporaryDirectory() as td:
                 and rreceipt["outcome"] == "passed"
             ), rreceipt
             print(rid, rreceipt["outcome"])
+
+        hc_ok = subprocess.run(
+            [worker, "--healthcheck", "--max-age", "60"],
+            env=dict(PM_VERIFY_HEARTBEAT_FILE=str(runner_heartbeat)),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert hc_ok.returncode == 0, hc_ok.stderr
+        hc_missing = subprocess.run(
+            [worker, "--healthcheck"],
+            env=dict(PM_VERIFY_HEARTBEAT_FILE=str(root / "missing-heartbeat")),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert hc_missing.returncode == 1, hc_missing.returncode
+        hc_bad_arg = subprocess.run(
+            [worker, "--healthcheck", "--max-age", "not-a-number"],
+            env=dict(PM_VERIFY_HEARTBEAT_FILE=str(runner_heartbeat)),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert hc_bad_arg.returncode == 2, hc_bad_arg.returncode
     finally:
         stop(daemon, expect_clean=True)
         stop(proc, expect_clean=True)

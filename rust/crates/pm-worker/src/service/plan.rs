@@ -245,7 +245,7 @@ pub(super) fn validate_runner_plan(
     if !cfg
         .runner_allowlist
         .as_ref()
-        .is_none_or(|allowed| allowed.contains(&canonical_program))
+        .is_some_and(|allowed| allowed.contains(&canonical_program))
     {
         return None;
     }
@@ -354,6 +354,7 @@ impl Drop for RunnerJob {
 pub(super) fn execute_runner(
     plan: &RunnerPlan,
     program: &Path,
+    address_space_bytes: u64,
     cancel: &AtomicBool,
 ) -> (Outcome, Option<FailureClass>) {
     let Ok(job_bytes) = serde_json::to_vec(&plan.request) else {
@@ -370,6 +371,29 @@ pub(super) fn execute_runner(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
+    // SAFETY: the post-fork closure only uses the async-signal-safe getrlimit/setrlimit
+    // syscalls and records errno on failure, before any runner code is executed.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut current = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_AS, &mut current) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let capped = current.rlim_max.min(address_space_bytes);
+            let limit = libc::rlimit {
+                rlim_cur: capped,
+                rlim_max: capped,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
@@ -478,7 +502,7 @@ pub(super) fn dispatch_plan(
     match plan {
         Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cancel),
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
-            Some(program) => execute_runner(&p, &program, cancel),
+            Some(program) => execute_runner(&p, &program, cfg.runner_max_mem_bytes, cancel),
             None => (Outcome::InfraFault, Some(FailureClass::Environment)),
         },
         _ => (Outcome::InfraFault, Some(FailureClass::Environment)),

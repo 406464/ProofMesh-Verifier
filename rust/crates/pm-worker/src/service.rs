@@ -15,14 +15,17 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::BTreeSet,
-    env, fmt, fs,
+    env, fmt,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const DEFAULT_POLL_MS: u64 = 1_000;
@@ -30,6 +33,9 @@ const MIN_POLL_MS: u64 = 50;
 const MAX_POLL_MS: u64 = 60_000;
 const MAX_BACKOFF_SECS: u64 = 30;
 const MAX_RENEW_SECS: u64 = 60;
+const DEFAULT_RUNNER_MAX_MEM_BYTES: u64 = 4 << 30;
+const MIN_RUNNER_MAX_MEM_BYTES: u64 = 64 << 20;
+const MAX_RUNNER_MAX_MEM_BYTES: u64 = 64 << 30;
 
 const RENEW_ACTIVE: u8 = 0;
 const RENEW_LOST: u8 = 1;
@@ -137,6 +143,8 @@ struct ServiceConfig {
     poll_interval: Duration,
     renew_interval: Option<Duration>,
     runner_allowlist: Option<BTreeSet<PathBuf>>,
+    runner_max_mem_bytes: u64,
+    heartbeat_file: PathBuf,
 }
 
 impl ServiceConfig {
@@ -234,6 +242,12 @@ impl ServiceConfig {
         }
 
         let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
+        let runner_max_mem_bytes =
+            parse_runner_max_mem_bytes(optional_env_var("PM_VERIFY_RUNNER_MAX_MEM_BYTES")?)?;
+        let heartbeat_file = crate::resolve_heartbeat_path();
+        if !is_safe_abs_path(&heartbeat_file) {
+            return Err(ServiceError::Config("absolute heartbeat path required"));
+        }
 
         Ok(Self {
             base,
@@ -245,6 +259,8 @@ impl ServiceConfig {
             poll_interval: Duration::from_millis(poll_ms),
             renew_interval: renew_secs.map(Duration::from_secs),
             runner_allowlist,
+            runner_max_mem_bytes,
+            heartbeat_file,
         })
     }
 }
@@ -292,6 +308,45 @@ fn parse_runner_allowlist(raw: &str) -> Result<BTreeSet<PathBuf>, ServiceError> 
         set.insert(canonical);
     }
     Ok(set)
+}
+
+fn parse_runner_max_mem_bytes(raw: Option<String>) -> Result<u64, ServiceError> {
+    let bytes = match raw {
+        Some(val) => val
+            .parse::<u64>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_RUNNER_MAX_MEM_BYTES"))?,
+        None => DEFAULT_RUNNER_MAX_MEM_BYTES,
+    };
+    if !(MIN_RUNNER_MAX_MEM_BYTES..=MAX_RUNNER_MAX_MEM_BYTES).contains(&bytes) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_RUNNER_MAX_MEM_BYTES out of allowed range",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn touch_heartbeat(path: &Path) {
+    let Ok(mut file) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        eprintln!("verifier service warning: failed to open heartbeat file");
+        return;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        eprintln!("verifier service warning: heartbeat path is not a regular file");
+        return;
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if writeln!(file, "{secs}").is_err() {
+        eprintln!("verifier service warning: failed to write heartbeat file");
+    }
 }
 
 #[derive(Deserialize)]
@@ -350,6 +405,7 @@ fn spawn_lease_renewer(
     token: String,
     lease: &ExecutionLease,
     interval: Duration,
+    heartbeat_file: PathBuf,
     control: &RenewControl,
 ) -> thread::JoinHandle<()> {
     let request_id = lease.request_id.clone();
@@ -389,6 +445,7 @@ fn spawn_lease_renewer(
                             cancel.store(true, Ordering::Release);
                             break;
                         }
+                        touch_heartbeat(&heartbeat_file);
                     }
                     Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
                         state.store(RENEW_UNAUTHORIZED, Ordering::Release);
@@ -472,6 +529,7 @@ fn tick(
         cfg.token.clone(),
         &lease,
         compute_renew_interval(&lease, cfg.renew_interval),
+        cfg.heartbeat_file.clone(),
         &control,
     );
 
@@ -543,8 +601,10 @@ fn run_loop(
     cfg: &ServiceConfig,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), ServiceError> {
+    touch_heartbeat(&cfg.heartbeat_file);
     let mut backoff = cfg.poll_interval;
     while !should_stop(stop) {
+        touch_heartbeat(&cfg.heartbeat_file);
         match tick(client, cfg, stop) {
             Ok(TickOutcome::Processed) => {
                 backoff = cfg.poll_interval;
