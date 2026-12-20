@@ -522,6 +522,28 @@ impl QueueState {
         })
     }
 
+    /// True when a claim at logical time `now` would change state: there is an
+    /// expired lease to reap or a queued job matching `capabilities`. Used by
+    /// transports to skip a durable rewrite on an empty claim.
+    pub fn claim_has_work(&self, capabilities: &[String], now: u64) -> bool {
+        let has_expired = self.jobs.values().any(|job| {
+            job.state == JobState::Leased
+                && job
+                    .active_lease
+                    .as_ref()
+                    .is_some_and(|lease| lease.expires_at <= now)
+        });
+        let has_queued = self.jobs.values().any(|job| {
+            job.state == JobState::Queued
+                && job.attempts < self.max_attempts
+                && (capabilities.is_empty()
+                    || capabilities
+                        .iter()
+                        .any(|capability| capability == &job.request.capability))
+        });
+        has_expired || has_queued
+    }
+
     /// Claim the oldest queued job matching `capabilities` (empty slice accepts
     /// any capability). Expired leases are reaped first.
     pub fn claim(
@@ -1044,10 +1066,22 @@ impl QueueStore {
     where
         F: FnOnce(&mut QueueState) -> Result<T, QueueError>,
     {
+        self.transact_maybe(|state| Ok((f(state)?, true)))
+    }
+
+    /// Like [`transact`](Self::transact), but persists only when the closure
+    /// reports `changed = true`. A no-op read-modify cycle leaves `queue.json`
+    /// byte-identical (no rewrite, no fsync) and does not advance the clock.
+    pub fn transact_maybe<F, T>(&self, f: F) -> Result<T, QueueError>
+    where
+        F: FnOnce(&mut QueueState) -> Result<(T, bool), QueueError>,
+    {
         let _guard = FileLockGuard::acquire(self.lock_path.clone(), self.stale_lock_age)?;
         let mut state = self.load_unlocked()?;
-        let out = f(&mut state)?;
-        self.save_unlocked(&state)?;
+        let (out, changed) = f(&mut state)?;
+        if changed {
+            self.save_unlocked(&state)?;
+        }
         Ok(out)
     }
 }
