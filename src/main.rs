@@ -311,35 +311,34 @@ fn env_token(name: &str) -> Option<String> {
 }
 
 fn load_token_file(path: &str) -> Result<Vec<ScopedToken>, String> {
-    let bytes = fs::read(path).map_err(|err| format!("read token file failed: {err}"))?;
-    if bytes.len() > 64 * 1024 {
+    const MAX_TOKEN_FILE_BYTES: usize = 64 * 1024;
+    let file = fs::File::open(path).map_err(|err| format!("read token file failed: {err}"))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_TOKEN_FILE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("read token file failed: {err}"))?;
+    if bytes.len() > MAX_TOKEN_FILE_BYTES {
         return Err("token file exceeds 64 KiB".to_string());
     }
     let text = String::from_utf8(bytes).map_err(|_| "token file is not UTF-8".to_string())?;
     let mut tokens = Vec::new();
-    for (index, raw) in text.lines().enumerate() {
+    for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (role, token) = match line.split_once('=') {
-            Some((role, token)) => (role.trim(), token.trim()),
-            None => ("all", line),
-        };
-        let entry = match role {
-            "all" => ScopedToken::all(token),
-            "submit" => ScopedToken::for_role(Role::Submit, token),
-            "worker" => ScopedToken::for_role(Role::Worker, token),
-            "executor" => ScopedToken::for_role(Role::Executor, token),
-            "admin" => ScopedToken::for_role(Role::Admin, token),
-            other => {
-                return Err(format!(
-                    "token file line {}: unknown role '{other}'",
-                    index + 1
-                ));
-            }
-        };
-        tokens.push(entry);
+        // Only an exact known role name before `=` is a role prefix. Anything
+        // else (for example raw base64 with `=` padding) is one `all` token,
+        // and error messages never echo a token value.
+        let scoped = line.split_once('=').and_then(|(role, secret)| match role {
+            "all" => Some(ScopedToken::all(secret)),
+            "submit" => Some(ScopedToken::for_role(Role::Submit, secret)),
+            "worker" => Some(ScopedToken::for_role(Role::Worker, secret)),
+            "executor" => Some(ScopedToken::for_role(Role::Executor, secret)),
+            "admin" => Some(ScopedToken::for_role(Role::Admin, secret)),
+            _ => None,
+        });
+        tokens.push(scoped.unwrap_or_else(|| ScopedToken::all(line)));
     }
     Ok(tokens)
 }
@@ -549,6 +548,9 @@ fn run_serve(args: &[String]) -> Result<String, String> {
         TcpListener::bind(chosen).map_err(|err| format!("bind {chosen} failed: {err}"))?;
     let handle =
         pm_verifier_contract::http::spawn(listener, dir, config).map_err(|e| e.to_string())?;
+    // Install handlers before announcing readiness so a supervisor reacting
+    // to the "listening" line with SIGTERM is never met by a default action.
+    signals::install();
     let line = json!({
         "status": "listening",
         "addr": handle.addr.to_string(),
@@ -559,7 +561,6 @@ fn run_serve(args: &[String]) -> Result<String, String> {
     io::stdout()
         .flush()
         .map_err(|err| format!("flush stdout failed: {err}"))?;
-    signals::install();
     while !signals::requested() {
         thread::sleep(Duration::from_millis(20));
     }
@@ -613,14 +614,12 @@ mod signals {
         STOP.store(true, Ordering::SeqCst);
     }
     extern "C" {
-        fn signal(sig: i32, handler: usize) -> usize;
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
     pub fn install() {
-        let handler: extern "C" fn(i32) = handle;
-        let address = handler as usize;
         unsafe {
-            let _ = signal(2, address);
-            let _ = signal(15, address);
+            let _ = signal(2, handle);
+            let _ = signal(15, handle);
         }
     }
     pub fn requested() -> bool {

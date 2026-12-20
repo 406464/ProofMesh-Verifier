@@ -25,7 +25,7 @@ export PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>'
 | `--worker-token TOKEN` | 无 | 允许 `POST /v1/claims`、`POST /v1/leases/renew`、`POST /v1/receipts`（非权威回执）与 `GET /v1/jobs/{id}`。 |
 | `--executor-token TOKEN` | 无 | 包含 worker 权限，另允许提交权威回执（`trusted=true` 或 `outcome=passed\|failed`）；受控模式必需。 |
 | `--admin-token TOKEN` | 无 | 仅允许 `POST /v1/reap`、`GET /v1/jobs/{id}` 以及 `X-Verifier-Now` 时钟请求头；`--allow-client-clock` 必需。 |
-| `--auth-token-file PATH` | 无 | 从文件加载令牌：每行 `all=TOKEN` / `submit=TOKEN` / `worker=TOKEN` / `executor=TOKEN` / `admin=TOKEN`，无 `=` 的行等价 `all=TOKEN`，`#` 开头为注释；空白行忽略。文件上限 64 KiB，建议权限 `0600`。 |
+| `--auth-token-file PATH` | 无 | 从文件加载令牌：仅当 `=` 前的名字是已知角色（`all`/`submit`/`worker`/`executor`/`admin`）时才解析为 `<role>=TOKEN`；否则整行作为 `all` 令牌（因此含 `=` 填充的原始 base64 令牌可直接按行写入）。`#` 开头为注释，空白行忽略；以 `File::open(...).take(64 KiB + 1)` 限长读取，超限拒绝。错误信息不回显令牌值；建议文件权限 `0600`。 |
 | `--allow-anonymous-loopback` | 关 | 显式 opt-in 的**仅回环**无鉴权测试模式。要求未配置任何令牌、未设 `--trusted-executor`、未开 `--allow-client-clock`；与令牌或非回环绑定同时使用会拒绝启动。 |
 | `--allow-non-loopback-bind` | 关 | 显式允许绑定非回环地址；仍强制要求令牌（匿名模式不可能通过）。 |
 | `--max-attempts N` | 3（空队列） | `1..=32`；已有队列的 `max_attempts` 不一致时启动失败。 |
@@ -36,7 +36,7 @@ export PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>'
 | `--trusted-executor WORKER_ID` | 无 | 进程内受控执行端标识，可签发 `passed` / `failed`；**永不落盘**。要求配置 `--executor-token` 或 `--auth-token`，与 `--offline-only` 互斥。 |
 | `--offline-only` | 默认 | 显式声明离线模式：仅接受 `not_run` 回执。 |
 
-**令牌来源**：每个角色取对应 CLI flag；未给 flag 时读取环境变量 `PM_VERIFIER_AUTH_TOKEN`、`PM_VERIFIER_SUBMIT_TOKEN`、`PM_VERIFIER_WORKER_TOKEN`、`PM_VERIFIER_EXECUTOR_TOKEN`、`PM_VERIFIER_ADMIN_TOKEN`；`--auth-token-file` 可追加多条。令牌必须为 16–4096 位可打印 ASCII 且不含空白；比较使用常量时间比较；`Debug` 输出与任何响应都不回显令牌。
+**令牌来源**：每个角色取对应 CLI flag；未给 flag 时读取环境变量 `PM_VERIFIER_AUTH_TOKEN`、`PM_VERIFIER_SUBMIT_TOKEN`、`PM_VERIFIER_WORKER_TOKEN`、`PM_VERIFIER_EXECUTOR_TOKEN`、`PM_VERIFIER_ADMIN_TOKEN`；`--auth-token-file` 可追加多条。令牌必须为 16–4096 位可打印 ASCII 且不含空白；比较使用常量时间比较（长度不同不在早期分支提前返回）；`Debug` 输出、启动错误与任何响应都不回显令牌值。
 
 **启动顺序**：先解析并校验参数、令牌/角色/受控执行端/时钟与回环约束，再校验队列状态（损坏、容量、`max_attempts` 不匹配、非法受控执行端标识），全部通过后才 `bind` 并进入 accept 循环；任一失败不监听端口。收到 `SIGINT` / `SIGTERM`（Windows 为控制台 Ctrl+C/Ctrl+Break）后停止接受新连接，等待在途请求结束（受请求总超时约束）后以 0 退出。
 
@@ -60,7 +60,10 @@ export PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>'
 - 未配置令牌且未显式 `--allow-anonymous-loopback` → **拒绝启动**。
 - `--allow-anonymous-loopback` 只允许回环绑定、无令牌、无 `--trusted-executor`、无 `--allow-client-clock`；所有请求按全角色处理，仅用于本地测试。
 - 非回环绑定必须同时有 `--allow-non-loopback-bind` 与令牌；匿名模式与非回环绑定互斥。
-- 受控模式（`--trusted-executor`）下，只有 `executor` 角色可提交 `passed`/`failed`/`trusted=true` 回执；队列仍用 `TrustPolicy` 校验 `receipt.worker_id == trusted_executor`，普通 `worker` 令牌即使拿到 `active_lease` 也不能伪造权威结论。
+- 受控模式（`--trusted-executor WORKER_ID`）下：
+  - 只有 `executor` 角色可提交 `passed`/`failed`/`trusted=true` 回执；队列仍用 `TrustPolicy` 校验 `receipt.worker_id == trusted_executor`。
+  - 凡 `claim`/`renew`/`receipts` 的 `worker_id` 等于 `trusted_executor`，同样强制要求 `executor` 角色——普通 `worker` 令牌不能冒充受控执行端领取作业、续租、或用 `not_run`/`infra_fault` 提前关闭/耗尽它的活跃租约。
+  - `GET /v1/jobs/{id}` 对非 `executor`/`admin` 角色（submit、worker）把 `active_lease.lease_id` 脱敏为 `"<redacted>"`（其余字段与结构保持不变）；仅 executor/admin 能看到完整 `lease_id`。
 - 每个 `POST` 端点（含 `/v1/reap`）都要求 `Content-Type: application/json`（允许 `; charset=utf-8` 等参数）；缺失或其它类型返回 `415 unsupported_media_type`，阻止跨站 `text/plain` 简单请求。
 - 不内置 TLS 与鉴权代理：默认只监听回环地址；对外暴露时必须置于受信网络或带 TLS/鉴权的反向代理之后。请求体不携带交付正文，只携带摘要与绑定字段。
 
@@ -76,7 +79,7 @@ export PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>'
 | `POST` | `/v1/leases/renew` | `{"request_id":"…","lease_id":"lease-<16hex>","worker_id":"w1","ttl":30}` | `{"status":"renewed","lease":{…}}` |
 | `POST` | `/v1/receipts` | `Receipt`：11 项请求绑定 + `lease_id`/`worker_id`/`epoch`/`attempt`/`outcome`/`failure_class`/`trusted`（+ 可选 `detail`） | `{"status":"completed\|replayed","receipt":{…}}` 或 `{"status":"requeued","request_id":"…","attempt":N,"remaining_attempts":N,"failure_class":"…"}` |
 | `POST` | `/v1/reap` | 无（请求体忽略，建议空体或 `{}`；仍需 JSON Content-Type） | `{"requeued":["…"],"exhausted":["…"]}` |
-| `GET` | `/v1/jobs/{request_id}` | — | `JobStatusView`：`request`、`state`(queued/leased/completed/exhausted)、`attempts`、`max_attempts`、`active_lease`、`attempt_history`、`receipt` |
+| `GET` | `/v1/jobs/{request_id}` | — | `JobStatusView`：`request`、`state`(queued/leased/completed/exhausted)、`attempts`、`max_attempts`、`active_lease`、`attempt_history`、`receipt`；非 executor/admin 角色看到的 `active_lease.lease_id` 为 `"<redacted>"` |
 
 `Request` 字段：`schema_version`、`request_id`、`project_id`、`bench_id`、`manifest_version`、`work_id`、`work_version`、`delivery_id`、`capability`、`environment_id`、`content_sha256`。`request_id` 为 1–128 位 ASCII 字母/数字/`-_:.`；路径只接受单段 `/v1/jobs/{id}`，多段（如 `/v1/jobs/a/b`）返回 404，`.`/`..` 或首字符非字母数字的标识返回 400 `invalid_request_id`。
 
@@ -128,7 +131,7 @@ export PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>'
 ## 信任边界与并发
 
 - 默认 `offline_only`；离线回执仅允许 `not_run`。`--trusted-executor` 只存在于当前服务进程内存，`queue.json` 不写入该字段；服务重启后若不带该 flag 自动回到离线语义。
-- 受控模式下权威回执需 `executor` 角色令牌 + `TrustPolicy` 的 `worker_id == trusted_executor` 双重校验；`executor` 令牌不落盘、不写入 `queue.json`。
+- 受控模式下权威回执需 `executor` 角色令牌 + `TrustPolicy` 的 `worker_id == trusted_executor` 双重校验；针对 `trusted_executor` 的 claim/renew/receipt 一律要求 `executor` 角色，`worker` 令牌无法劫持或提前关闭其租约；非 executor/admin 读取状态时 `active_lease.lease_id` 已脱敏。`executor` 令牌不落盘、不写入 `queue.json`。
 - 不持有 PM 凭据、不读写 PM 数据库或工单/交付/复核状态；服务停机不影响 PM。
 - 队列状态只写 `<state-dir>/queue.json`（原子替换）与临时锁文件；与 CLI 子命令兼容共享同一 `--state-dir`。
 

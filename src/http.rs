@@ -56,8 +56,13 @@ pub const MAX_CLIENT_CLOCK_ADVANCE: u64 = 86_400;
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCEPT_POLL: Duration = Duration::from_millis(10);
 const TRUSTED_HEADER: &str = "x-verifier-now";
-const CONFIDENTIAL_HEADERS: [&str; 4] =
-    ["content-length", "host", "x-verifier-now", "authorization"];
+const CONFIDENTIAL_HEADERS: [&str; 5] = [
+    "content-length",
+    "host",
+    "x-verifier-now",
+    "authorization",
+    "content-type",
+];
 
 const ROLE_SUBMIT: u8 = 1;
 const ROLE_WORKER: u8 = 2;
@@ -275,14 +280,14 @@ fn require_role(roles: u8, needed: u8, what: &str) -> Result<(), ApiError> {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    let max_len = a.len().max(b.len());
     let mut diff = 0u8;
-    for (left, right) in a.iter().zip(b.iter()) {
+    for index in 0..max_len {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
         diff |= left ^ right;
     }
-    diff == 0
+    diff == 0 && a.len() == b.len()
 }
 
 fn role_mask(tokens: &[ScopedToken]) -> u8 {
@@ -1078,6 +1083,17 @@ fn is_authoritative_receipt(receipt: &Receipt) -> bool {
     receipt.trusted || matches!(receipt.outcome, Outcome::Passed | Outcome::Failed)
 }
 
+fn require_executor_for_trusted_worker(
+    config: &ServerConfig,
+    roles: u8,
+    worker_id: &str,
+) -> Result<(), ApiError> {
+    if config.trusted_executor.as_deref() == Some(worker_id) {
+        require_role(roles, ROLE_EXECUTOR, "executor")?;
+    }
+    Ok(())
+}
+
 fn to_value(value: impl serde::Serialize) -> Result<Value, ApiError> {
     serde_json::to_value(value)
         .map_err(|err| ApiError::new(500, "serialization_error", err.to_string()))
@@ -1159,11 +1175,18 @@ fn dispatch(
                 ));
             }
             let view = store.read(|state| state.status(id))?;
-            to_value(view)
+            let mut value = to_value(view)?;
+            if roles & (ROLE_EXECUTOR | ROLE_ADMIN) == 0 {
+                if let Some(active) = value.get_mut("active_lease").and_then(Value::as_object_mut) {
+                    active.insert("lease_id".to_string(), json!("<redacted>"));
+                }
+            }
+            Ok(value)
         }
         Route::Claims => {
             require_role(roles, ROLE_WORKER, "worker")?;
             let body: ClaimBody = parse_json(&req.body)?;
+            require_executor_for_trusted_worker(config, roles, &body.worker_id)?;
             let capabilities = sanitize_capabilities(body.capabilities)?;
             let lease = store.transact_maybe(|state| {
                 let now = clock_for_state(state, config, supplied_now)?;
@@ -1179,6 +1202,7 @@ fn dispatch(
         Route::Renew => {
             require_role(roles, ROLE_WORKER, "worker")?;
             let body: RenewBody = parse_json(&req.body)?;
+            require_executor_for_trusted_worker(config, roles, &body.worker_id)?;
             let lease = store.transact(|state| {
                 let now = clock_for_state(state, config, supplied_now)?;
                 state.renew(
@@ -1194,6 +1218,7 @@ fn dispatch(
         Route::Receipts => {
             require_role(roles, ROLE_WORKER, "worker")?;
             let receipt: Receipt = parse_json(&req.body)?;
+            require_executor_for_trusted_worker(config, roles, &receipt.worker_id)?;
             if is_authoritative_receipt(&receipt) {
                 require_role(roles, ROLE_EXECUTOR, "executor")?;
             }
@@ -1232,12 +1257,18 @@ fn handle_connection(
         let mut reader = DeadlineReader::new(&stream, deadline);
         match read_request(&mut reader, deadline, Some(&stream)) {
             Ok(Some(req)) => {
-                let _serial = serial
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match dispatch(store, policy, auth, config, &req) {
-                    Ok(value) => HttpResponse::ok(&value),
-                    Err(err) => HttpResponse::error(&err),
+                let respond =
+                    |request: &HttpRequest| match dispatch(store, policy, auth, config, request) {
+                        Ok(value) => HttpResponse::ok(&value),
+                        Err(err) => HttpResponse::error(&err),
+                    };
+                if req.method == "GET" && req.path == "/healthz" {
+                    respond(&req)
+                } else {
+                    let _serial = serial
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    respond(&req)
                 }
             }
             Ok(None) => return,
@@ -1430,6 +1461,9 @@ mod tests {
             assert_eq!(err.status, 400, "input: {raw:?}");
         }
         assert!(parse(b"GET /healthz HTTP/1.0\r\n\r\n").unwrap().is_some());
+        assert!(constant_time_eq(b"same-token", b"same-token"));
+        assert!(!constant_time_eq(b"same-token", b"same-toke"));
+        assert!(!constant_time_eq(b"same-token", b"same-tokeN"));
         let expired = {
             let mut reader = BufReader::new(Cursor::new(
                 b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),

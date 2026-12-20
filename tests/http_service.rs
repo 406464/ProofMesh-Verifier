@@ -512,19 +512,61 @@ fn bearer_roles_and_executor_token_isolation() {
     assert_eq!(status, 403);
     assert_eq!(forbidden["code"], "forbidden");
 
-    // Worker token claims as worker-a and renews.
-    let (status, claimed) = post_as(addr, WORKER, "/v1/claims", &claim);
+    // A worker token cannot act as the configured trusted executor, even for
+    // claiming or renewing/closing with a non-authoritative receipt.
+    let (status, forbidden) = post_as(addr, WORKER, "/v1/claims", &claim);
+    assert_eq!(status, 403);
+    assert_eq!(forbidden["code"], "forbidden");
+
+    // Executor token (which includes worker permission) claims as worker-a.
+    let (status, claimed) = post_as(addr, EXECUTOR, "/v1/claims", &claim);
     assert_eq!(status, 200);
     assert_eq!(claimed["status"], "claimed");
     let lease = claimed["lease"].clone();
     assert_eq!(lease["worker_id"], "worker-a");
+    let real_lease_id = lease["lease_id"].as_str().expect("lease id").to_string();
+
+    // active_lease.lease_id is visible only to executor/admin roles.
+    for token in [SUBMIT, WORKER] {
+        let (status, view) = get_as(addr, token, "/v1/jobs/job-a");
+        assert_eq!(status, 200, "token {token}");
+        assert_eq!(view["state"], "leased");
+        assert!(view["active_lease"].is_object(), "{view}");
+        assert_eq!(view["active_lease"]["lease_id"], "<redacted>");
+        assert_ne!(view["active_lease"]["lease_id"], real_lease_id.as_str());
+    }
+    for token in [EXECUTOR, ADMIN] {
+        let (status, view) = get_as(addr, token, "/v1/jobs/job-a");
+        assert_eq!(status, 200, "token {token}");
+        assert_eq!(view["active_lease"]["lease_id"], real_lease_id.as_str());
+    }
+
     let renew = json!({
         "request_id": "job-a",
-        "lease_id": lease["lease_id"],
+        "lease_id": real_lease_id,
         "worker_id": "worker-a",
         "ttl": 300,
     });
-    assert_eq!(post_as(addr, WORKER, "/v1/leases/renew", &renew).0, 200);
+    // A worker token cannot renew the trusted executor's lease...
+    let (status, forbidden) = post_as(addr, WORKER, "/v1/leases/renew", &renew);
+    assert_eq!(status, 403);
+    assert_eq!(forbidden["code"], "forbidden");
+    // ...nor close it with a non-authoritative receipt.
+    let not_run = receipt_for(&request, &lease, "not_run", false);
+    let (status, forbidden) = post_as(addr, WORKER, "/v1/receipts", &not_run);
+    assert_eq!(status, 403);
+    assert_eq!(forbidden["code"], "forbidden");
+    let mut infra = receipt_for(&request, &lease, "infra_fault", false);
+    infra["failure_class"] = json!("environment");
+    let (status, forbidden) = post_as(addr, WORKER, "/v1/receipts", &infra);
+    assert_eq!(status, 403);
+    assert_eq!(forbidden["code"], "forbidden");
+
+    // Executor can renew, and the lease is still intact for its verdict.
+    let (status, renewed) = post_as(addr, EXECUTOR, "/v1/leases/renew", &renew);
+    assert_eq!(status, 200, "{renewed:?}");
+    assert_eq!(renewed["status"], "renewed");
+    assert_eq!(renewed["lease"]["lease_id"], real_lease_id.as_str());
 
     // Worker token cannot sign an authoritative verdict; executor token can.
     let passed = receipt_for(&request, &lease, "passed", true);
@@ -554,6 +596,19 @@ fn bearer_roles_and_executor_token_isolation() {
     assert_eq!(claimed_b["status"], "claimed");
     let lease_b = claimed_b["lease"].clone();
     assert_eq!(lease_b["worker_id"], "worker-b");
+    // A normal worker id may renew and submit a non-authoritative receipt.
+    let renew_b = json!({
+        "request_id": "job-b",
+        "lease_id": lease_b["lease_id"],
+        "worker_id": "worker-b",
+        "ttl": 300,
+    });
+    assert_eq!(post_as(addr, WORKER, "/v1/leases/renew", &renew_b).0, 200);
+    let not_run_b = receipt_for(&request_b, &lease_b, "not_run", false);
+    let (status, completed_b) = post_as(addr, WORKER, "/v1/receipts", &not_run_b);
+    assert_eq!(status, 200);
+    assert_eq!(completed_b["status"], "completed");
+    // An executor token still cannot bypass the TrustPolicy worker binding.
     let passed_b = receipt_for(&request_b, &lease_b, "passed", true);
     let (status, rejected) = post_as(addr, EXECUTOR, "/v1/receipts", &passed_b);
     assert_eq!(status, 403);
@@ -608,7 +663,7 @@ fn bearer_roles_and_executor_token_isolation() {
         "POST",
         "/v1/reap",
         Some(b"{}"),
-        &[("X-Verifier-Now", "105")],
+        &[("X-Verifier-Now", "200")],
     );
     assert_eq!(status, 200);
 
@@ -954,6 +1009,7 @@ fn proxy_headers_content_type_and_strict_parsing() {
         "Content-Length: 0\r\nContent-Length: 1\r\n",
         "Authorization: Bearer test-token-aaaaaaaaaaaaaaaa\r\nAuthorization: Bearer test-token-bbbbbbbbbbbbbbbb\r\n",
         "Host: one.example\r\nHost: two.example\r\n",
+        "Content-Type: text/plain\r\n",
     ] {
         let raw = format!(
             "POST /v1/jobs HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n{header}\r\n"
@@ -1367,10 +1423,13 @@ fn start_and_read_announcement(
 fn cli_serve_loads_tokens_from_env_and_file() {
     let dir = TempDir::new("token-sources");
     let file_token = "file-auth-token-0123456789abcdef";
+    let base64_token = "dG9rZW4tZm9yLWJhc2U2NC1wYWRkaW5nLXRlc3Q=";
     let token_file = dir.path.join("tokens.txt");
     fs::write(
         &token_file,
-        format!("# roles\nexecutor=executor-file-token-0123456789\nall={file_token}\n"),
+        format!(
+            "# roles\nexecutor=executor-file-token-0123456789\nall={file_token}\n{base64_token}\n"
+        ),
     )
     .expect("write token file");
     let state_dir = dir.path.to_str().unwrap();
@@ -1396,6 +1455,11 @@ fn cli_serve_loads_tokens_from_env_and_file() {
     assert_eq!(enqueued["status"], "enqueued");
     let (status, denied) = post_as(addr, "wrong-token-0123456789abcdef", "/v1/jobs", &request);
     assert_eq!(status, 401, "{denied:?}");
+    // A raw base64 token with `=` padding (no role prefix) is a valid `all` token.
+    let request_b64 = request_json("base64-job", "lean4:l1");
+    let (status, enqueued_b64) = post_as(addr, base64_token, "/v1/jobs", &request_b64);
+    assert_eq!(status, 200, "{enqueued_b64:?}");
+    assert_eq!(enqueued_b64["status"], "enqueued");
     let _ = child.kill();
     let _ = child.wait();
 
@@ -1421,6 +1485,44 @@ fn cli_serve_loads_tokens_from_env_and_file() {
     assert_eq!(enqueued["status"], "enqueued");
     let _ = child.kill();
     let _ = child.wait();
+
+    // Invalid token content fails without echoing the secret, and an oversized
+    // token file is rejected by a bounded read.
+    let bad_file = dir.path.join("bad-tokens.txt");
+    fs::write(&bad_file, "SECRET_MARKER_0123456789 with-space\n").expect("write bad token file");
+    let output = Command::new(BIN)
+        .args([
+            "serve",
+            "--state-dir",
+            state_dir,
+            "--bind",
+            "127.0.0.1:0",
+            "--auth-token-file",
+            bad_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run serve with invalid token file");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("SECRET_MARKER"), "secret echoed: {stderr}");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SECRET_MARKER"));
+    let huge_file = dir.path.join("huge-tokens.txt");
+    fs::write(&huge_file, "a".repeat(64 * 1024 + 1)).expect("write huge token file");
+    let output = Command::new(BIN)
+        .args([
+            "serve",
+            "--state-dir",
+            state_dir,
+            "--bind",
+            "127.0.0.1:0",
+            "--auth-token-file",
+            huge_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run serve with huge token file");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("exceeds 64 KiB"), "{stderr}");
 }
 
 #[test]
