@@ -89,12 +89,13 @@ impl ReceiptSigner {
         expected: &Receipt,
     ) -> Result<Option<SignedReceipt>, QueueError> {
         let path = self.receipt_path(request_id);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(QueueError::Io(format!("stat signed receipt: {err}"))),
+        let Some(file) = open_sidecar_file(&path)? else {
+            return Ok(None);
         };
-        if !meta.file_type().is_file() {
+        let meta = file
+            .metadata()
+            .map_err(|e| QueueError::Io(format!("stat signed receipt: {e}")))?;
+        if !meta.is_file() {
             return Err(QueueError::CorruptState(
                 "signed receipt entry is not a regular file".into(),
             ));
@@ -104,8 +105,6 @@ impl ReceiptSigner {
                 "signed receipt exceeds size limit".into(),
             ));
         }
-        let file = fs::File::open(&path)
-            .map_err(|e| QueueError::Io(format!("open signed receipt: {e}")))?;
         let mut raw = Vec::new();
         file.take(MAX_SIGNED_RECEIPT_BYTES + 1)
             .read_to_end(&mut raw)
@@ -138,10 +137,37 @@ impl ReceiptSigner {
     }
 }
 
+fn open_sidecar_file(path: &Path) -> Result<Option<fs::File>, QueueError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match opts.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(QueueError::CorruptState(
+            "signed receipt entry is a symlink".into(),
+        )),
+        Err(err) => Err(QueueError::Io(format!("open signed receipt: {err}"))),
+    }
+}
+
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
-        fs::create_dir_all(dir)
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
             .map_err(|e| QueueError::Io(format!("create signed_receipts dir: {e}")))?;
     }
     let file_name = path
@@ -157,11 +183,14 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
                 attempt += 1;
@@ -191,4 +220,64 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use pm_verifier_contract::protocol::{ExecutionLease, Outcome, Request};
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    #[test]
+    fn sidecar_permissions_and_symlink_rejection() {
+        let td = tempfile::tempdir().unwrap();
+        let signer = ReceiptSigner::new(
+            td.path(),
+            b"receipt-key-0123456789abcdef01234567".to_vec(),
+            Some("k1".into()),
+        )
+        .unwrap();
+        let req = Request {
+            schema_version: 1,
+            request_id: "perm-job".into(),
+            project_id: "alpha".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "0.1.0".into(),
+            work_id: "w-1".into(),
+            work_version: 1,
+            delivery_id: "d-1".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            content_sha256: "a".repeat(64),
+        };
+        let lease = ExecutionLease {
+            lease_id: "lease-0000000000000001".into(),
+            request_id: req.request_id.clone(),
+            worker_id: "worker-1".into(),
+            epoch: 1,
+            attempt: 1,
+            acquired_at: 100,
+            expires_at: 220,
+        };
+        let r = Receipt::from_request_and_lease(&req, &lease, Outcome::Passed, None, true, None);
+        let signed = signer.sign(&r).unwrap();
+        signer.store_overwrite(&req.request_id, &signed).unwrap();
+
+        let dir_mode = fs::metadata(&signer.dir).unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let path = signer.receipt_path(&req.request_id);
+        let file_mode = fs::metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        let loaded = signer.load(&req.request_id, &r).unwrap();
+        assert_eq!(loaded, Some(signed));
+
+        let target = td.path().join("target.json");
+        fs::write(&target, b"{}").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(matches!(
+            signer.load(&req.request_id, &r),
+            Err(QueueError::CorruptState(_))
+        ));
+    }
 }

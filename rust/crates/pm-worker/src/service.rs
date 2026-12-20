@@ -233,10 +233,7 @@ impl ServiceConfig {
             ));
         }
 
-        let runner_allowlist = match optional_env_var("PM_VERIFY_RUNNER_ALLOWLIST")? {
-            Some(raw) => Some(parse_runner_allowlist(&raw)?),
-            None => None,
-        };
+        let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
 
         Ok(Self {
             base,
@@ -261,7 +258,22 @@ fn optional_env_var(name: &'static str) -> Result<Option<String>, ServiceError> 
     }
 }
 
+fn parse_runner_allowlist_env(
+    raw: Result<String, env::VarError>,
+) -> Result<Option<BTreeSet<PathBuf>>, ServiceError> {
+    match raw {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ServiceError::Config(
+            "non-UTF-8 PM_VERIFY_RUNNER_ALLOWLIST",
+        )),
+        Ok(val) => parse_runner_allowlist(&val).map(Some),
+    }
+}
+
 fn parse_runner_allowlist(raw: &str) -> Result<BTreeSet<PathBuf>, ServiceError> {
+    if raw.trim().is_empty() {
+        return Err(ServiceError::Config("empty PM_VERIFY_RUNNER_ALLOWLIST"));
+    }
     let mut set = BTreeSet::new();
     for entry in raw.split(':') {
         if entry.is_empty() {
@@ -278,9 +290,6 @@ fn parse_runner_allowlist(raw: &str) -> Result<BTreeSet<PathBuf>, ServiceError> 
         let canonical = fs::canonicalize(path)
             .map_err(|_| ServiceError::Config("allowlisted runner path cannot be resolved"))?;
         set.insert(canonical);
-    }
-    if set.is_empty() {
-        return Err(ServiceError::Config("empty PM_VERIFY_RUNNER_ALLOWLIST"));
     }
     Ok(set)
 }
@@ -307,22 +316,30 @@ fn check_status(
 fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Duration>) -> Duration {
     override_interval.unwrap_or_else(|| {
         let ttl = lease.expires_at.saturating_sub(lease.acquired_at);
-        Duration::from_secs((ttl / 3).clamp(5, 40))
+        let max_safe = if ttl > 1 { ttl - 1 } else { 1 };
+        let secs = (ttl / 3).clamp(1, 40).min(max_safe);
+        Duration::from_secs(secs)
     })
+}
+
+fn should_stop(stop: &AtomicBool) -> bool {
+    STOP.load(Ordering::Acquire) || stop.load(Ordering::Acquire)
 }
 
 struct RenewControl {
     done: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
+    stop: Arc<AtomicBool>,
 }
 
 impl RenewControl {
-    fn new() -> Self {
+    fn new(stop: Arc<AtomicBool>) -> Self {
         Self {
             done: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             state: Arc::new(AtomicU8::new(RENEW_ACTIVE)),
+            stop,
         }
     }
 }
@@ -338,13 +355,16 @@ fn spawn_lease_renewer(
     let request_id = lease.request_id.clone();
     let lease_id = lease.lease_id.clone();
     let worker_id = lease.worker_id.clone();
+    let epoch = lease.epoch;
+    let attempt = lease.attempt;
     let done = control.done.clone();
     let cancel = control.cancel.clone();
     let state = control.state.clone();
+    let stop = control.stop.clone();
     thread::spawn(move || {
         let mut next_renew = Instant::now() + interval;
         while !done.load(Ordering::Acquire) {
-            if STOP.load(Ordering::Acquire) {
+            if should_stop(&stop) {
                 cancel.store(true, Ordering::Release);
                 break;
             }
@@ -361,6 +381,8 @@ fn spawn_lease_renewer(
                                 && renewed.lease_id == lease_id
                                 && renewed.request_id == request_id
                                 && renewed.worker_id == worker_id
+                                && renewed.epoch == epoch
+                                && renewed.attempt == attempt
                         });
                         if !valid {
                             state.store(RENEW_LOST, Ordering::Release);
@@ -396,7 +418,11 @@ enum TickOutcome {
     Stopped,
 }
 
-fn tick(client: &Client, cfg: &ServiceConfig) -> Result<TickOutcome, ServiceError> {
+fn tick(
+    client: &Client,
+    cfg: &ServiceConfig,
+    stop: &Arc<AtomicBool>,
+) -> Result<TickOutcome, ServiceError> {
     let claim_url = cfg
         .base
         .join("v1/claim")
@@ -439,7 +465,7 @@ fn tick(client: &Client, cfg: &ServiceConfig) -> Result<TickOutcome, ServiceErro
         return Err(ServiceError::LeaseBinding);
     }
 
-    let control = RenewControl::new();
+    let control = RenewControl::new(stop.clone());
     let renewer = spawn_lease_renewer(
         client.clone(),
         renew_url,
@@ -462,7 +488,7 @@ fn tick(client: &Client, cfg: &ServiceConfig) -> Result<TickOutcome, ServiceErro
         RENEW_LOST => return Err(ServiceError::LeaseLost),
         _ => {}
     }
-    if STOP.load(Ordering::Acquire) && control.cancel.load(Ordering::Acquire) {
+    if should_stop(stop) && control.cancel.load(Ordering::Acquire) {
         return Ok(TickOutcome::Stopped);
     }
 
@@ -480,13 +506,16 @@ fn tick(client: &Client, cfg: &ServiceConfig) -> Result<TickOutcome, ServiceErro
         .json(&receipt)
         .send()
         .map_err(|_| ServiceError::Transport)?;
+    if complete_resp.status().as_u16() == 409 {
+        return Err(ServiceError::LeaseLost);
+    }
     let _ = check_status(complete_resp)?;
     Ok(TickOutcome::Processed)
 }
 
-fn sleep_interruptible(duration: Duration) {
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
     let deadline = Instant::now() + duration;
-    while !STOP.load(Ordering::Acquire) {
+    while !should_stop(stop) {
         let now = Instant::now();
         if now >= deadline {
             break;
@@ -509,29 +538,20 @@ fn install_signal_handlers() -> Result<(), ServiceError> {
     Ok(())
 }
 
-pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
-    let cfg = ServiceConfig::load(options)?;
-    install_signal_handlers()?;
-    let client = Client::builder()
-        .timeout(Duration::from_secs(12))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| ServiceError::Transport)?;
-
-    if !continuous {
-        let _ = tick(&client, &cfg)?;
-        return Ok(());
-    }
-
+fn run_loop(
+    client: &Client,
+    cfg: &ServiceConfig,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), ServiceError> {
     let mut backoff = cfg.poll_interval;
-    while !STOP.load(Ordering::Acquire) {
-        match tick(&client, &cfg) {
+    while !should_stop(stop) {
+        match tick(client, cfg, stop) {
             Ok(TickOutcome::Processed) => {
                 backoff = cfg.poll_interval;
             }
             Ok(TickOutcome::Idle) => {
                 backoff = cfg.poll_interval;
-                sleep_interruptible(cfg.poll_interval);
+                sleep_interruptible(cfg.poll_interval, stop);
             }
             Ok(TickOutcome::Stopped) => break,
             Err(ServiceError::LeaseLost) => {
@@ -540,11 +560,29 @@ pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
             }
             Err(err) if err.is_transient() => {
                 eprintln!("{err}");
-                sleep_interruptible(backoff);
+                sleep_interruptible(backoff, stop);
                 backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
             }
             Err(err) => return Err(err),
         }
     }
     Ok(())
+}
+
+pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
+    let cfg = ServiceConfig::load(options)?;
+    install_signal_handlers()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ServiceError::Transport)?;
+    let stop = Arc::new(AtomicBool::new(false));
+
+    if !continuous {
+        let _ = tick(&client, &cfg, &stop)?;
+        return Ok(());
+    }
+
+    run_loop(&client, &cfg, &stop)
 }

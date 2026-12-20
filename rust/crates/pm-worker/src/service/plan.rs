@@ -213,34 +213,46 @@ pub(super) fn validate_runner_plan(
     plan: &RunnerPlan,
     request: &Request,
     cfg: &ServiceConfig,
-) -> bool {
-    !request.capability.starts_with("lean4:")
-        && cfg
+) -> Option<PathBuf> {
+    if request.capability.starts_with("lean4:")
+        || !cfg
             .capability
             .as_deref()
             .is_none_or(|c| c == request.capability)
-        && cfg
+        || !cfg
             .environment
             .as_deref()
             .is_none_or(|e| e == request.environment_id)
-        && is_safe_abs_path(&plan.program)
-        && is_safe_abs_path(&plan.input_file)
-        && plan.args.len() <= MAX_RUNNER_ARGS
-        && plan
+        || !is_safe_abs_path(&plan.program)
+        || !is_safe_abs_path(&plan.input_file)
+        || plan.args.len() > MAX_RUNNER_ARGS
+        || !plan
             .args
             .iter()
             .all(|a| a.len() <= MAX_RUNNER_ARG_BYTES && !a.as_bytes().contains(&0))
-        && (1..=MAX_RUNNER_TIMEOUT_SECS).contains(&plan.timeout_secs)
-        && (1024..=MAX_RUNNER_OUTPUT_BYTES).contains(&plan.max_output_bytes)
-        && fs::metadata(&plan.program)
-            .ok()
-            .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && m.mode() & 0o002 == 0)
-        && cfg.runner_allowlist.as_ref().is_none_or(|allowed| {
-            fs::canonicalize(&plan.program)
-                .ok()
-                .is_some_and(|p| allowed.contains(&p))
-        })
-        && verify_input_file_digest(&plan.input_file, &request.content_sha256)
+        || !(1..=MAX_RUNNER_TIMEOUT_SECS).contains(&plan.timeout_secs)
+        || !(1024..=MAX_RUNNER_OUTPUT_BYTES).contains(&plan.max_output_bytes)
+    {
+        return None;
+    }
+    let canonical_program = fs::canonicalize(&plan.program).ok()?;
+    if !fs::metadata(&canonical_program)
+        .ok()
+        .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && m.mode() & 0o002 == 0)
+    {
+        return None;
+    }
+    if !cfg
+        .runner_allowlist
+        .as_ref()
+        .is_none_or(|allowed| allowed.contains(&canonical_program))
+    {
+        return None;
+    }
+    if !verify_input_file_digest(&plan.input_file, &request.content_sha256) {
+        return None;
+    }
+    Some(canonical_program)
 }
 
 pub(super) fn parse_runner_result(
@@ -285,56 +297,92 @@ impl Drop for TempWorkDir {
     }
 }
 
-fn kill_process_group(child: &mut std::process::Child) {
-    let pid = child.id() as libc::pid_t;
-    if pid > 0 {
-        // SAFETY: child is session/process-group leader created via setsid() and not yet reaped.
+// Keep the leader unreaped until the entire process group has been signalled.
+// Reaping the leader first would permit its numerical PID to be reused.
+struct RunnerJob(Option<std::process::Child>);
+
+impl RunnerJob {
+    fn exited(&self) -> std::io::Result<bool> {
+        let Some(child) = self.0.as_ref() else {
+            return Ok(true);
+        };
+        let pid = child.id();
+        // SAFETY: waitid initializes `info` on success. Zero initialization handles
+        // WNOHANG returning without a waitable child, and WNOWAIT leaves the leader
+        // unreaped until finish() kills the entire process group.
         unsafe {
-            let _ = libc::kill(-pid, libc::SIGKILL);
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(info.si_pid() != 0)
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+
+    fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let Some(mut child) = self.0.take() else {
+            return Err(std::io::Error::other("child already reaped"));
+        };
+        let pgid = child.id() as libc::pid_t;
+        // SAFETY: process_group(0) created a new group led by this still-unreaped child.
+        if pgid > 0 && unsafe { libc::kill(-pgid, libc::SIGKILL) } < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+        child.wait()
+    }
 }
 
-fn execute_runner(plan: &RunnerPlan, cancel: &AtomicBool) -> (Outcome, Option<FailureClass>) {
+impl Drop for RunnerJob {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _ = self.finish();
+        }
+    }
+}
+
+pub(super) fn execute_runner(
+    plan: &RunnerPlan,
+    program: &Path,
+    cancel: &AtomicBool,
+) -> (Outcome, Option<FailureClass>) {
     let Ok(job_bytes) = serde_json::to_vec(&plan.request) else {
         return (Outcome::InfraFault, Some(FailureClass::Environment));
     };
     let Ok(workdir) = TempWorkDir::create() else {
         return (Outcome::InfraFault, Some(FailureClass::Environment));
     };
-    let mut cmd = Command::new(&plan.program);
+    let mut cmd = Command::new(program);
     cmd.args(&plan.args)
         .current_dir(&workdir.0)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // SAFETY: setsid(2) is async-signal-safe and isolates child processes in their own group.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+        .stderr(Stdio::null())
+        .process_group(0);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
     };
-    let pgid = child.id() as libc::pid_t;
-    if child
-        .stdin
-        .take()
-        .is_some_and(|mut stdin| stdin.write_all(&job_bytes).is_err())
-    {
-        kill_process_group(&mut child);
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let mut job = RunnerJob(Some(child));
+    if stdin.is_some_and(|mut pipe| pipe.write_all(&job_bytes).is_err()) {
+        let _ = job.finish();
         return (Outcome::InfraFault, Some(FailureClass::Environment));
     }
-    let Some(stdout) = child.stdout.take() else {
-        kill_process_group(&mut child);
+    let Some(stdout) = stdout else {
+        let _ = job.finish();
         return (Outcome::InfraFault, Some(FailureClass::Environment));
     };
     let limit = plan.max_output_bytes;
@@ -347,33 +395,42 @@ fn execute_runner(plan: &RunnerPlan, cancel: &AtomicBool) -> (Outcome, Option<Fa
     let deadline = Instant::now() + Duration::from_secs(plan.timeout_secs);
     let status = loop {
         if cancel.load(Ordering::Acquire) {
-            kill_process_group(&mut child);
+            let _ = job.finish();
             return (Outcome::InfraFault, Some(FailureClass::Environment));
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => {
-                kill_process_group(&mut child);
-                return (Outcome::InfraFault, Some(FailureClass::Timeout));
-            }
+        if Instant::now() >= deadline {
+            let _ = job.finish();
+            return (Outcome::InfraFault, Some(FailureClass::Timeout));
+        }
+        match job.exited() {
+            Ok(true) => match job.finish() {
+                Ok(status) => break status,
+                Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
+            },
+            Ok(false) => thread::sleep(Duration::from_millis(20)),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => {
-                kill_process_group(&mut child);
+                let _ = job.finish();
                 return (Outcome::InfraFault, Some(FailureClass::Environment));
             }
         }
     };
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(100));
-    let Ok((read_ok, buf)) = rx.recv_timeout(remaining) else {
-        if pgid > 0 {
-            // SAFETY: terminate any lingering grandchild still holding stdout open.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGKILL);
+    let (read_ok, buf) = loop {
+        if cancel.load(Ordering::Acquire) {
+            return (Outcome::InfraFault, Some(FailureClass::Environment));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step = remaining.min(Duration::from_millis(20));
+        match rx.recv_timeout(step) {
+            Ok(result) => break result,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return (Outcome::InfraFault, Some(FailureClass::Timeout));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (Outcome::InfraFault, Some(FailureClass::Environment));
             }
         }
-        return (Outcome::InfraFault, Some(FailureClass::Timeout));
     };
     if !read_ok {
         return (Outcome::InfraFault, Some(FailureClass::Environment));
@@ -420,7 +477,10 @@ pub(super) fn dispatch_plan(
     }
     match plan {
         Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cancel),
-        Plan::Runner(p) if validate_runner_plan(&p, request, cfg) => execute_runner(&p, cancel),
+        Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
+            Some(program) => execute_runner(&p, &program, cancel),
+            None => (Outcome::InfraFault, Some(FailureClass::Environment)),
+        },
         _ => (Outcome::InfraFault, Some(FailureClass::Environment)),
     }
 }

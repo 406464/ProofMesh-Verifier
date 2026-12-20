@@ -732,6 +732,7 @@ dependencies = [
  "hmac",
  "hyper",
  "hyper-util",
+ "libc",
  "pm-verifier-contract",
  "serde",
  "serde_json",
