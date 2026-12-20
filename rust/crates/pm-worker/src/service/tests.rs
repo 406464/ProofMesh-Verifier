@@ -1,10 +1,11 @@
 use super::{
-    compute_renew_interval, parse_runner_allowlist_env,
+    compute_renew_interval, parse_runner_allowlist_env, parse_runner_max_mem_bytes,
     plan::{
         execute_runner, parse_runner_result, validate_lean_plan, validate_runner_plan, Plan,
         RunnerPlan,
     },
     run_loop, tick, Options, ServiceConfig, ServiceError, TickOutcome,
+    DEFAULT_RUNNER_MAX_MEM_BYTES,
 };
 use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
 use reqwest::blocking::Client;
@@ -47,6 +48,7 @@ fn test_cfg(
     environment: Option<&str>,
     allowlist: Option<BTreeSet<PathBuf>>,
 ) -> ServiceConfig {
+    let heartbeat_file = plans.join("heartbeat");
     ServiceConfig {
         base: reqwest::Url::parse("http://127.0.0.1:8791/").unwrap(),
         token: "worker-token-0123456789abcdef01234567".into(),
@@ -57,6 +59,8 @@ fn test_cfg(
         poll_interval: Duration::from_millis(50),
         renew_interval: None,
         runner_allowlist: allowlist,
+        runner_max_mem_bytes: DEFAULT_RUNNER_MAX_MEM_BYTES,
+        heartbeat_file,
     }
 }
 
@@ -202,7 +206,14 @@ fn runner_plan_rejects_lean4_traversal_symlink_writable_and_allowlist_mismatch()
     let good_req = sample_req("lab725:holdout-check", b"{\"ok\":true}");
     let lean_req = sample_req("lean4:l1", b"{\"ok\":true}");
     let bad_digest_req = sample_req("lab725:holdout-check", b"other");
-    let cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    let canonical_prog = fs::canonicalize(&prog).unwrap();
+    let allow_list = BTreeSet::from([canonical_prog.clone()]);
+    let cfg = test_cfg(
+        dir.path().to_path_buf(),
+        None,
+        None,
+        Some(allow_list.clone()),
+    );
 
     let plan = RunnerPlan {
         request: good_req.clone(),
@@ -212,11 +223,17 @@ fn runner_plan_rejects_lean4_traversal_symlink_writable_and_allowlist_mismatch()
         timeout_secs: 10,
         max_output_bytes: 4096,
     };
+    // Fail closed when PM_VERIFY_RUNNER_ALLOWLIST is unset or empty.
+    let unset_allow_cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    assert!(validate_runner_plan(&plan, &good_req, &unset_allow_cfg).is_none());
+    let empty_allow_cfg = test_cfg(dir.path().to_path_buf(), None, None, Some(BTreeSet::new()));
+    assert!(validate_runner_plan(&plan, &good_req, &empty_allow_cfg).is_none());
+
     assert!(validate_runner_plan(&plan, &lean_req, &cfg).is_none());
     assert!(validate_runner_plan(&plan, &bad_digest_req, &cfg).is_none());
     assert_eq!(
         validate_runner_plan(&plan, &good_req, &cfg),
-        Some(fs::canonicalize(&prog).unwrap())
+        Some(canonical_prog)
     );
 
     // Reject path traversal in program or input_file.
@@ -254,7 +271,12 @@ fn runner_plan_rejects_lean4_traversal_symlink_writable_and_allowlist_mismatch()
     fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Enforce configured capability/environment and runner allowlist.
-    let cap_cfg = test_cfg(dir.path().to_path_buf(), Some("other:cap"), None, None);
+    let cap_cfg = test_cfg(
+        dir.path().to_path_buf(),
+        Some("other:cap"),
+        None,
+        Some(allow_list),
+    );
     assert!(validate_runner_plan(&plan, &good_req, &cap_cfg).is_none());
 
     let other_bin = dir.path().join("other.sh");
@@ -263,11 +285,6 @@ fn runner_plan_rejects_lean4_traversal_symlink_writable_and_allowlist_mismatch()
     deny_list.insert(fs::canonicalize(&other_bin).unwrap());
     let deny_cfg = test_cfg(dir.path().to_path_buf(), None, None, Some(deny_list));
     assert!(validate_runner_plan(&plan, &good_req, &deny_cfg).is_none());
-
-    let mut allow_list = BTreeSet::new();
-    allow_list.insert(fs::canonicalize(&prog).unwrap());
-    let allow_cfg = test_cfg(dir.path().to_path_buf(), None, None, Some(allow_list));
-    assert!(validate_runner_plan(&plan, &good_req, &allow_cfg).is_some());
 }
 
 #[test]
@@ -305,7 +322,7 @@ fn execute_runner_kills_leaked_grandchild_and_honors_cancel() {
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
-    let out = execute_runner(&plan, &grandchild, &cancel);
+    let out = execute_runner(&plan, &grandchild, DEFAULT_RUNNER_MAX_MEM_BYTES, &cancel);
     assert_eq!(out, (Outcome::Passed, None));
     assert!(
         start.elapsed() < Duration::from_secs(3),
@@ -331,13 +348,87 @@ fn execute_runner_kills_leaked_grandchild_and_honors_cancel() {
         trigger.store(true, Ordering::Release);
     });
     let cancel_start = Instant::now();
-    let cancelled = execute_runner(&sleep_plan, &sleeper, &cancel_flag);
+    let cancelled = execute_runner(
+        &sleep_plan,
+        &sleeper,
+        DEFAULT_RUNNER_MAX_MEM_BYTES,
+        &cancel_flag,
+    );
     handle.join().unwrap();
     assert_eq!(
         cancelled,
         (Outcome::InfraFault, Some(FailureClass::Environment))
     );
     assert!(cancel_start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn execute_runner_enforces_rlimit_as_and_parses_mem_env() {
+    assert_eq!(
+        parse_runner_max_mem_bytes(None).unwrap(),
+        DEFAULT_RUNNER_MAX_MEM_BYTES
+    );
+    assert_eq!(
+        parse_runner_max_mem_bytes(Some((1u64 << 30).to_string())).unwrap(),
+        1 << 30
+    );
+    for bad in ["abc", "0", "1024", "999999999999999"] {
+        assert!(
+            matches!(
+                parse_runner_max_mem_bytes(Some(bad.to_owned())),
+                Err(ServiceError::Config(_))
+            ),
+            "{bad:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.json");
+    fs::write(&input, b"{}").unwrap();
+    let req = sample_req("lab725:holdout-check", b"{}");
+    let digest = "e".repeat(64);
+    let passed = json!({
+        "schema_version": 1,
+        "request_id": req.request_id,
+        "config_sha256": digest,
+        "result_sha256": digest,
+        "outcome": "passed"
+    })
+    .to_string();
+    let failed = json!({
+        "schema_version": 1,
+        "request_id": req.request_id,
+        "config_sha256": digest,
+        "result_sha256": digest,
+        "outcome": "failed"
+    })
+    .to_string();
+
+    let cap_bytes: u64 = 256 << 20;
+    let cap_kib = cap_bytes / 1024;
+    let script = dir.path().join("check-rlimit.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nlim=$(ulimit -v)\nif [ \"$lim\" != \"unlimited\" ] && [ \"$lim\" -le {cap_kib} ]; then\n  printf '%s\\n' '{passed}'\nelse\n  printf '%s\\n' '{failed}'\nfi\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let plan = RunnerPlan {
+        request: req,
+        program: script.clone(),
+        args: vec![],
+        input_file: input,
+        timeout_secs: 10,
+        max_output_bytes: 4096,
+    };
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        execute_runner(&plan, &script, cap_bytes, &cancel),
+        (Outcome::Passed, None)
+    );
 }
 
 #[test]
@@ -539,11 +630,12 @@ fn lease_renewer_renews_during_slow_runner_job() {
         (renew_count, completed_outcome)
     });
 
+    let allowlist = BTreeSet::from([fs::canonicalize(&script).unwrap()]);
     let mut cfg = test_cfg(
         dir.path().to_path_buf(),
         Some("lab725:holdout-check"),
         Some("runner-v1"),
-        None,
+        Some(allowlist),
     );
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     cfg.renew_interval = Some(Duration::from_secs(1));
@@ -557,6 +649,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
     let (renew_count, completed_outcome) = server.join().unwrap();
     assert!(renew_count >= 1, "expected at least one /v1/renew call");
     assert_eq!(completed_outcome, Some(Outcome::Passed));
+    assert!(cfg.heartbeat_file.is_file());
 }
 
 #[test]
@@ -648,4 +741,5 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
     run_loop(&client, &cfg, &stop).unwrap();
     let completes = server.join().unwrap();
     assert_eq!(completes, vec!["stale-job-1", "good-job-2"]);
+    assert!(cfg.heartbeat_file.is_file());
 }

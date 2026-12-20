@@ -43,6 +43,14 @@
      PM_VERIFY_WORKER_TOKEN=... \
      /opt/proofmesh/pm-worker --service
      ```
+   - **Runner 白名单强制开启（Fail-Closed）与内存上限**：
+     - 纯 `lean4:*` Worker 无需配置 `PM_VERIFY_RUNNER_ALLOWLIST`。
+     - 任何执行外部实验 Runner（`Plan::Runner` / 非 `lean4:*` 能力）的 Worker **必须**显式配置非空的冒号分隔绝对路径白名单 `PM_VERIFY_RUNNER_ALLOWLIST`（如 `/opt/proofmesh/runners/lab725-check`）；未设置或为空时 `pm-worker` 默认拒绝执行所有 `RunnerPlan`。
+     - **安全警告**：生产环境**严禁**将通用解释器（如 `/usr/bin/python3`、`/bin/sh`、`/bin/bash`）加入 `PM_VERIFY_RUNNER_ALLOWLIST` 并允许计划传递不受限的 `args`；应仅放行经管理员审计的专用非全局可写包装脚本或编译型 Runner 可执行文件。
+     - `execute_runner` 会在子进程 `pre_exec` 强制施加 `RLIMIT_AS` 虚拟内存硬上限（默认 `4 GiB`，可通过 `PM_VERIFY_RUNNER_MAX_MEM_BYTES` 在 `[64 MiB, 64 GiB]` 内按需调整），并保留独立进程组与 `waitid(WNOWAIT)` 杀组防孤儿机制。
+   - **容器原生健康检查（零 Python 依赖）**：
+     - `--service` 常驻模式在配置校验通过启动时、每轮轮询周期以及长任务 `/v1/renew` 续租成功时都会刷新心跳文件（优先读取 `PM_VERIFY_HEARTBEAT_FILE`，其次 `PROOFMESH_HEARTBEAT_FILE`，默认 `/tmp/proofmesh-heartbeat`）。
+     - Docker Compose 可直接配置 `healthcheck: ["CMD", "/opt/proofmesh/pm-worker", "--healthcheck"]`（可选 `--max-age SECS`，默认 `120`；文件存在且 `mtime` 距今 `<= max_age` 返回 `0`，缺失或过期返回 `1`，参数非法返回 `2`）。
    - **信任边界红线**：非 `lean4:*` 能力（如 `lab725:holdout-check`）的 Runner 计划在 `pm-worker` 端拒绝执行 `lean4:*` 请求，且主仓 `verifier-shadow receipt` 仅在 `capability == "lean4:l1"` 且 HMAC-SHA256 验签与 11 项字段全量一致时输出 `verification_status: "verified"`。
 
 ## 3. 切换后冒烟验收
