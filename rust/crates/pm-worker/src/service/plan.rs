@@ -1,0 +1,486 @@
+//! Local plan loading, validation, Lean 4 verification, and hardened Lab Runner v1 execution.
+use super::ServiceConfig;
+use pm_executor::{
+    verification::{Module, Verifier},
+    Limits, TrustedBaseline,
+};
+use pm_verifier_contract::protocol::{
+    is_valid_sha256_hex, FailureClass, Outcome, Request, SCHEMA_VERSION,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    env,
+    fs::{self, DirBuilder, OpenOptions},
+    io::{Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        process::CommandExt,
+    },
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 60;
+const MAX_LEAN_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
+const MAX_RUNNER_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_RUNNER_OUTPUT_BYTES: usize = 65_536;
+const MAX_RUNNER_OUTPUT_BYTES: usize = 262_144;
+const MAX_RUNNER_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PLAN_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_RUNNER_ARGS: usize = 64;
+const MAX_RUNNER_ARG_BYTES: usize = 4_096;
+
+pub(super) fn is_safe_abs_path(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(super) enum Plan {
+    Lean(LeanPlan),
+    Runner(RunnerPlan),
+}
+
+impl Plan {
+    fn request(&self) -> &Request {
+        match self {
+            Self::Lean(p) => &p.request,
+            Self::Runner(p) => &p.request,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LeanPlan {
+    pub(super) request: Request,
+    pub(super) source: String,
+    pub(super) signatures: Vec<String>,
+    #[serde(default)]
+    pub(super) allowed_imports: BTreeSet<String>,
+    #[serde(default)]
+    pub(super) lake: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) target_module: Option<String>,
+    pub(super) lean: PathBuf,
+    pub(super) directory: PathBuf,
+    pub(super) revision: String,
+    pub(super) toolchain: String,
+    pub(super) manifest_sha256: String,
+    #[serde(default = "default_lean_timeout")]
+    pub(super) timeout_secs: u64,
+}
+
+fn default_lean_timeout() -> u64 {
+    DEFAULT_LEAN_TIMEOUT_SECS
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RunnerPlan {
+    pub(super) request: Request,
+    pub(super) program: PathBuf,
+    #[serde(default)]
+    pub(super) args: Vec<String>,
+    pub(super) input_file: PathBuf,
+    #[serde(default = "default_runner_timeout")]
+    pub(super) timeout_secs: u64,
+    #[serde(default = "default_runner_output_bytes")]
+    pub(super) max_output_bytes: usize,
+}
+
+fn default_runner_timeout() -> u64 {
+    DEFAULT_RUNNER_TIMEOUT_SECS
+}
+
+fn default_runner_output_bytes() -> usize {
+    DEFAULT_RUNNER_OUTPUT_BYTES
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerResult {
+    schema_version: u8,
+    request_id: String,
+    config_sha256: String,
+    result_sha256: String,
+    outcome: Outcome,
+}
+
+pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &ServiceConfig) -> bool {
+    matches!(request.capability.as_str(), "lean4:l1" | "lean4:l1-glue")
+        && cfg
+            .capability
+            .as_deref()
+            .is_none_or(|c| c == request.capability)
+        && cfg
+            .environment
+            .as_deref()
+            .is_none_or(|e| e == request.environment_id)
+        && is_safe_abs_path(&plan.lean)
+        && is_safe_abs_path(&plan.directory)
+        && plan.lake.as_deref().is_none_or(is_safe_abs_path)
+        && (1..=MAX_LEAN_TIMEOUT_SECS).contains(&plan.timeout_secs)
+        && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
+}
+
+fn execute_lean(plan: &LeanPlan, cancel: &AtomicBool) -> (Outcome, Option<FailureClass>) {
+    let verifier = Verifier {
+        lean: &plan.lean,
+        lake: plan.lake.as_deref(),
+        directory: &plan.directory,
+        workspace_lock: &plan.directory.join(".workspace.lock"),
+        baseline: TrustedBaseline {
+            lean_toolchain: &plan.toolchain,
+            lake_manifest_sha256: &plan.manifest_sha256,
+            project_revision: &plan.revision,
+        },
+        memory_mb: 1024,
+        threads: 1,
+        limits: Limits {
+            timeout: Duration::from_secs(plan.timeout_secs),
+            output_bytes: 65_536,
+            address_space_bytes: 16 << 30,
+        },
+    };
+    let signatures = plan
+        .signatures
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let result = verifier.verify(
+        &Module {
+            source: &plan.source,
+            signatures: &signatures,
+            allowed_imports: &plan.allowed_imports,
+            target_module: plan.target_module.as_deref(),
+        },
+        cancel,
+    );
+    if result.ok && result.guard_ok && result.compiler_checked {
+        (Outcome::Passed, None)
+    } else if result.counts_toward_job_outcome() {
+        (Outcome::Failed, Some(FailureClass::ProofRejected))
+    } else {
+        (Outcome::InfraFault, Some(FailureClass::Environment))
+    }
+}
+
+fn verify_input_file_digest(path: &Path, expected_sha256: &str) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > MAX_RUNNER_INPUT_BYTES {
+        return false;
+    }
+    let mut hasher = Sha256::new();
+    let mut reader = file.take(MAX_RUNNER_INPUT_BYTES + 1);
+    let mut total = 0u64;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n as u64;
+                if total > MAX_RUNNER_INPUT_BYTES {
+                    return false;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return false,
+        }
+    }
+    hex::encode(hasher.finalize()) == expected_sha256
+}
+
+pub(super) fn validate_runner_plan(
+    plan: &RunnerPlan,
+    request: &Request,
+    cfg: &ServiceConfig,
+) -> Option<PathBuf> {
+    if request.capability.starts_with("lean4:")
+        || !cfg
+            .capability
+            .as_deref()
+            .is_none_or(|c| c == request.capability)
+        || !cfg
+            .environment
+            .as_deref()
+            .is_none_or(|e| e == request.environment_id)
+        || !is_safe_abs_path(&plan.program)
+        || !is_safe_abs_path(&plan.input_file)
+        || plan.args.len() > MAX_RUNNER_ARGS
+        || !plan
+            .args
+            .iter()
+            .all(|a| a.len() <= MAX_RUNNER_ARG_BYTES && !a.as_bytes().contains(&0))
+        || !(1..=MAX_RUNNER_TIMEOUT_SECS).contains(&plan.timeout_secs)
+        || !(1024..=MAX_RUNNER_OUTPUT_BYTES).contains(&plan.max_output_bytes)
+    {
+        return None;
+    }
+    let canonical_program = fs::canonicalize(&plan.program).ok()?;
+    if !fs::metadata(&canonical_program)
+        .ok()
+        .is_some_and(|m| m.is_file() && m.mode() & 0o111 != 0 && m.mode() & 0o002 == 0)
+    {
+        return None;
+    }
+    if !cfg
+        .runner_allowlist
+        .as_ref()
+        .is_none_or(|allowed| allowed.contains(&canonical_program))
+    {
+        return None;
+    }
+    if !verify_input_file_digest(&plan.input_file, &request.content_sha256) {
+        return None;
+    }
+    Some(canonical_program)
+}
+
+pub(super) fn parse_runner_result(
+    bytes: &[u8],
+    request: &Request,
+) -> (Outcome, Option<FailureClass>) {
+    let Ok(parsed) = serde_json::from_slice::<RunnerResult>(bytes) else {
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    };
+    if parsed.schema_version != SCHEMA_VERSION
+        || parsed.request_id != request.request_id
+        || !is_valid_sha256_hex(&parsed.config_sha256)
+        || !is_valid_sha256_hex(&parsed.result_sha256)
+    {
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    }
+    match parsed.outcome {
+        Outcome::Passed => (Outcome::Passed, None),
+        Outcome::Failed => (Outcome::Failed, Some(FailureClass::ProofRejected)),
+        Outcome::InfraFault | Outcome::NotRun => {
+            (Outcome::InfraFault, Some(FailureClass::Environment))
+        }
+    }
+}
+
+struct TempWorkDir(PathBuf);
+
+impl TempWorkDir {
+    fn create() -> std::io::Result<Self> {
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|_| std::io::Error::other("random generator unavailable"))?;
+        let path = env::temp_dir().join(format!("pm-runner-{}", hex::encode(nonce)));
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Keep the leader unreaped until the entire process group has been signalled.
+// Reaping the leader first would permit its numerical PID to be reused.
+struct RunnerJob(Option<std::process::Child>);
+
+impl RunnerJob {
+    fn exited(&self) -> std::io::Result<bool> {
+        let Some(child) = self.0.as_ref() else {
+            return Ok(true);
+        };
+        let pid = child.id();
+        // SAFETY: waitid initializes `info` on success. Zero initialization handles
+        // WNOHANG returning without a waitable child, and WNOWAIT leaves the leader
+        // unreaped until finish() kills the entire process group.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            if libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            ) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(info.si_pid() != 0)
+        }
+    }
+
+    fn finish(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let Some(mut child) = self.0.take() else {
+            return Err(std::io::Error::other("child already reaped"));
+        };
+        let pgid = child.id() as libc::pid_t;
+        // SAFETY: process_group(0) created a new group led by this still-unreaped child.
+        if pgid > 0 && unsafe { libc::kill(-pgid, libc::SIGKILL) } < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ESRCH) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        }
+        child.wait()
+    }
+}
+
+impl Drop for RunnerJob {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _ = self.finish();
+        }
+    }
+}
+
+pub(super) fn execute_runner(
+    plan: &RunnerPlan,
+    program: &Path,
+    cancel: &AtomicBool,
+) -> (Outcome, Option<FailureClass>) {
+    let Ok(job_bytes) = serde_json::to_vec(&plan.request) else {
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    };
+    let Ok(workdir) = TempWorkDir::create() else {
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(&plan.args)
+        .current_dir(&workdir.0)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
+    };
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let mut job = RunnerJob(Some(child));
+    if stdin.is_some_and(|mut pipe| pipe.write_all(&job_bytes).is_err()) {
+        let _ = job.finish();
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    }
+    let Some(stdout) = stdout else {
+        let _ = job.finish();
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    };
+    let limit = plan.max_output_bytes;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let ok = stdout.take(limit as u64 + 1).read_to_end(&mut buf).is_ok();
+        let _ = tx.send((ok, buf));
+    });
+    let deadline = Instant::now() + Duration::from_secs(plan.timeout_secs);
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = job.finish();
+            return (Outcome::InfraFault, Some(FailureClass::Environment));
+        }
+        if Instant::now() >= deadline {
+            let _ = job.finish();
+            return (Outcome::InfraFault, Some(FailureClass::Timeout));
+        }
+        match job.exited() {
+            Ok(true) => match job.finish() {
+                Ok(status) => break status,
+                Err(_) => return (Outcome::InfraFault, Some(FailureClass::Environment)),
+            },
+            Ok(false) => thread::sleep(Duration::from_millis(20)),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                let _ = job.finish();
+                return (Outcome::InfraFault, Some(FailureClass::Environment));
+            }
+        }
+    };
+    let (read_ok, buf) = loop {
+        if cancel.load(Ordering::Acquire) {
+            return (Outcome::InfraFault, Some(FailureClass::Environment));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let step = remaining.min(Duration::from_millis(20));
+        match rx.recv_timeout(step) {
+            Ok(result) => break result,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return (Outcome::InfraFault, Some(FailureClass::Timeout));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (Outcome::InfraFault, Some(FailureClass::Environment));
+            }
+        }
+    };
+    if !read_ok {
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    }
+    if buf.len() > limit {
+        return (Outcome::InfraFault, Some(FailureClass::ResourceLimit));
+    }
+    if !status.success() {
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    }
+    parse_runner_result(&buf, &plan.request)
+}
+
+pub(super) fn load_plan(spool: &Path, request_id: &str) -> Option<Plan> {
+    let path = spool.join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(request_id.as_bytes()))
+    ));
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_PLAN_BYTES {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 > MAX_PLAN_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<Plan>(&data).ok()
+}
+
+pub(super) fn dispatch_plan(
+    plan: Plan,
+    request: &Request,
+    cfg: &ServiceConfig,
+    cancel: &AtomicBool,
+) -> (Outcome, Option<FailureClass>) {
+    if plan.request() != request {
+        return (Outcome::InfraFault, Some(FailureClass::Environment));
+    }
+    match plan {
+        Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cancel),
+        Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
+            Some(program) => execute_runner(&p, &program, cancel),
+            None => (Outcome::InfraFault, Some(FailureClass::Environment)),
+        },
+        _ => (Outcome::InfraFault, Some(FailureClass::Environment)),
+    }
+}

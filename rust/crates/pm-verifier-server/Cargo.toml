@@ -1,0 +1,27 @@
+[package]
+name = "pm-verifier-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+axum = "0.8"
+hex.workspace = true
+hmac = "0.12"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+pm-verifier-contract = { path = "../../.." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2.workspace = true
+subtle = "2"
+tokio = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

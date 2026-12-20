@@ -1,0 +1,327 @@
+"""Linux CI: actual server, actual worker, pinned Lean. Only synthetic inputs."""
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+server, worker, lean = map(lambda p: str(Path(p).resolve()), sys.argv[1:])
+submit, execute, key, key_v2 = [secrets.token_hex(32) for _ in range(4)]
+
+
+def free_addr():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return "127.0.0.1:" + str(s.getsockname()[1])
+
+
+def get_healthz(addr):
+    with urlopen(f"http://{addr}/healthz", timeout=5) as r:
+        assert r.status == 200
+        return json.load(r)
+
+
+def post_with_headers(addr, op, obj, token, expected=200):
+    req = Request(
+        f"http://{addr}/v1/{op}",
+        json.dumps(obj).encode(),
+        {"Content-Type": "application/json", "Authorization": "Bearer " + token},
+    )
+    try:
+        with urlopen(req, timeout=15) as r:
+            assert r.status == expected, (op, r.status, expected)
+            return json.load(r), dict(r.headers.items())
+    except HTTPError as err:
+        if err.code != expected:
+            raise
+        return None, dict(err.headers.items())
+
+
+def post(addr, op, obj, token, expected=200):
+    body, _ = post_with_headers(addr, op, obj, token, expected)
+    return body
+
+
+def start(addr, server_env):
+    proc = subprocess.Popen([server], env=server_env)
+    for _ in range(100):
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited prematurely with code {proc.returncode}")
+        try:
+            health = get_healthz(addr)
+            assert health == {"ok": True}, health
+            return proc
+        except OSError:
+            time.sleep(0.05)
+    proc.terminate()
+    proc.wait(5)
+    raise RuntimeError("server did not start")
+
+
+def stop(proc, expect_clean=True):
+    if proc.poll() is None:
+        proc.terminate()
+    rc = proc.wait(10)
+    if expect_clean:
+        assert rc == 0, f"expected clean SIGTERM exit 0, got {rc}"
+
+
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    workspace = root / "workspace"
+    plans = root / "plans"
+    state = root / "state"
+    for directory in [workspace, plans, state]:
+        directory.mkdir()
+    pin = "leanprover/lean4:v4.36.0"
+    (workspace / "lean-toolchain").write_text(pin)
+    (workspace / "lake-manifest.json").write_bytes(b"{}")
+    (workspace / ".proofmesh-revision").write_text("a" * 40)
+
+    # 1. Non-loopback bind guard must refuse plaintext 0.0.0.0 without explicit opt-in.
+    refused_env = dict(
+        PM_VERIFY_BIND="0.0.0.0:0",
+        PM_VERIFY_STATE=str(state),
+        PM_VERIFY_SUBMIT_TOKEN=submit,
+        PM_VERIFY_WORKER_TOKEN=execute,
+        PM_VERIFY_RECEIPT_KEY=key,
+        PM_VERIFY_WORKER_ID="worker",
+        PM_VERIFY_CAPABILITY="lean4:l1",
+        PM_VERIFY_ENVIRONMENT="lean436",
+    )
+    refused = subprocess.run([server], env=refused_env, capture_output=True, text=True, timeout=10)
+    assert refused.returncode != 0, "expected non-loopback bind to fail closed"
+    assert "non-loopback" in refused.stderr, refused.stderr
+
+    addr = free_addr()
+    server_env = dict(
+        PM_VERIFY_BIND=addr,
+        PM_VERIFY_STATE=str(state),
+        PM_VERIFY_SUBMIT_TOKEN=submit,
+        PM_VERIFY_WORKER_TOKEN=execute,
+        PM_VERIFY_RECEIPT_KEY=key,
+        PM_VERIFY_RECEIPT_KEY_ID="key-v1",
+        PM_VERIFY_WORKER_ID="worker",
+        PM_VERIFY_CAPABILITY="lean4:l1",
+        PM_VERIFY_ENVIRONMENT="lean436",
+    )
+    worker_env = dict(
+        PM_VERIFY_URL="http://" + addr,
+        PM_VERIFY_PLANS=str(plans),
+        PM_VERIFY_WORKER_TOKEN=execute,
+        PM_VERIFY_WORKER_ID="worker",
+    )
+    proc = start(addr, server_env)
+    try:
+        # 2. HTTP status mapping for QueueError: 400 invalid id, 404 unknown job.
+        post(addr, "status", {"request_id": "../bad"}, submit, 400)
+        post(addr, "status", {"request_id": "missing-e2e-job"}, submit, 404)
+
+        for n, (proof, outcome) in enumerate([("by trivial", "passed"), ("by sorry", "failed")]):
+            source = f"theorem goal : True := {proof}\n"
+            rid = f"e2e-{n}"
+            job = dict(
+                schema_version=1,
+                project_id="sample",
+                bench_id="lean4-proof",
+                manifest_version="1",
+                request_id=rid,
+                work_id=rid,
+                work_version=1,
+                delivery_id=rid,
+                environment_id="lean436",
+                capability="lean4:l1",
+                content_sha256=hashlib.sha256(source.encode()).hexdigest(),
+            )
+            plan = dict(
+                request=job,
+                source=source,
+                signatures=["theorem goal : True"],
+                allowed_imports=[],
+                lean=lean,
+                directory=str(workspace),
+                toolchain=pin,
+                revision="a" * 40,
+                manifest_sha256=hashlib.sha256(b"{}").hexdigest(),
+            )
+            (plans / (hashlib.sha256(rid.encode()).hexdigest() + ".json")).write_text(
+                json.dumps(plan)
+            )
+            post(addr, "enqueue", job, execute, 401)
+            post(addr, "enqueue", job, "incorrect", 401)
+            assert post(addr, "enqueue", job, submit)["status"] == "enqueued"
+            assert post(addr, "enqueue", job, submit)["status"] == "replayed"
+            # 409 Conflict when same request_id has divergent bindings.
+            mutated = dict(job, content_sha256="0" * 64)
+            post(addr, "enqueue", mutated, submit, 409)
+            post(addr, "complete", dict(job, outcome="passed", trusted=True), submit, 401)
+
+            subprocess.run(
+                [
+                    worker,
+                    "--service-once",
+                    "--capability",
+                    "lean4:l1",
+                    "--environment",
+                    "lean436",
+                ],
+                env=worker_env,
+                check=True,
+                timeout=100,
+            )
+            result, headers = post_with_headers(addr, "status", {"request_id": rid}, submit)
+            assert result["state"] == "completed", result
+            signed = result["signed"]
+            assert signed["kid"] == "key-v1", signed
+            hdrs_lower = {k.lower(): v for k, v in headers.items()}
+            assert hdrs_lower.get("x-pm-signature-kid") == "key-v1", hdrs_lower
+            mac = hmac.digest(
+                key.encode(), b"pm-verifier-v1\n" + signed["payload"].encode(), "sha256"
+            )
+            assert hmac.compare_digest(mac.hex(), signed["mac"])
+            receipt = json.loads(signed["payload"])
+            assert all(receipt[k] == v for k, v in job.items())
+            assert receipt["trusted"] and receipt["outcome"] == outcome, receipt
+            print(rid, receipt["outcome"])
+
+        # Non-secret error logging when worker token is rejected.
+        bad_token = "bad-secret-canary-" + "x" * 32
+        bad_worker = subprocess.run(
+            [worker, "--service-once"],
+            env=dict(worker_env, PM_VERIFY_WORKER_TOKEN=bad_token),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert bad_worker.returncode != 0
+        assert "authentication rejected" in bad_worker.stderr, bad_worker.stderr
+        assert bad_token not in bad_worker.stderr
+
+        # 3. Graceful SIGTERM shutdown + key rotation persistence across restart.
+        stop(proc, expect_clean=True)
+        rotated_env = dict(
+            server_env,
+            PM_VERIFY_RECEIPT_KEY=key_v2,
+            PM_VERIFY_RECEIPT_KEY_ID="key-v2",
+        )
+        proc = start(addr, rotated_env)
+        reloaded, reloaded_headers = post_with_headers(addr, "status", {"request_id": rid}, submit)
+        assert reloaded == result, (reloaded, result)
+        reloaded_hdrs_lower = {k.lower(): v for k, v in reloaded_headers.items()}
+        assert reloaded_hdrs_lower.get("x-pm-signature-kid") == "key-v1", reloaded_hdrs_lower
+    finally:
+        stop(proc, expect_clean=True)
+
+    # 4. Second isolated instance: continuous --service daemon + /v1/renew + Lab Runner Contract v1.
+    addr = free_addr()
+    runner_state = root / "runner_state"
+    runner_state.mkdir()
+    runner_input = root / "holdout.json"
+    runner_input.write_bytes(b'{"candidate":"synthetic"}\n')
+    runner_script = root / "runner.py"
+    runner_script.write_text(
+        "import hashlib, json, sys, time\n"
+        "job = json.load(sys.stdin)\n"
+        "if job['request_id'] == 'e2e-runner-0':\n"
+        "    time.sleep(2.5)\n"
+        "d = hashlib.sha256(b'cfg').hexdigest()\n"
+        "print(json.dumps({'schema_version': 1, 'request_id': job['request_id'], "
+        "'config_sha256': d, 'result_sha256': d, 'outcome': 'passed'}))\n"
+    )
+    server_env = dict(
+        PM_VERIFY_BIND=addr,
+        PM_VERIFY_STATE=str(runner_state),
+        PM_VERIFY_SUBMIT_TOKEN=submit,
+        PM_VERIFY_WORKER_TOKEN=execute,
+        PM_VERIFY_RECEIPT_KEY=key,
+        PM_VERIFY_WORKER_ID="runner-worker",
+        PM_VERIFY_CAPABILITY="lab725:holdout-check",
+        PM_VERIFY_ENVIRONMENT="runner-v1",
+        PM_VERIFY_LEASE_TTL_SECS="5",
+    )
+    worker_env = dict(
+        PM_VERIFY_URL="http://" + addr,
+        PM_VERIFY_PLANS=str(plans),
+        PM_VERIFY_WORKER_TOKEN=execute,
+        PM_VERIFY_WORKER_ID="runner-worker",
+    )
+    proc = start(addr, server_env)
+    daemon = subprocess.Popen(
+        [
+            worker,
+            "--service",
+            "--poll-ms",
+            "100",
+            "--renew-secs",
+            "1",
+            "--capability",
+            "lab725:holdout-check",
+            "--environment",
+            "runner-v1",
+        ],
+        env=worker_env,
+    )
+    try:
+        for idx in range(2):
+            rid = f"e2e-runner-{idx}"
+            job = dict(
+                schema_version=1,
+                project_id="sample",
+                bench_id="parity-725",
+                manifest_version="0.1.0",
+                request_id=rid,
+                work_id=rid,
+                work_version=1,
+                delivery_id=rid,
+                environment_id="runner-v1",
+                capability="lab725:holdout-check",
+                content_sha256=hashlib.sha256(runner_input.read_bytes()).hexdigest(),
+            )
+            plan = dict(
+                request=job,
+                program=sys.executable,
+                args=[str(runner_script)],
+                input_file=str(runner_input),
+                timeout_secs=15,
+                max_output_bytes=16384,
+            )
+            (plans / (hashlib.sha256(rid.encode()).hexdigest() + ".json")).write_text(
+                json.dumps(plan)
+            )
+            if idx == 0:
+                spoof = dict(job, request_id="e2e-spoof", capability="lean4:l1")
+                post(addr, "enqueue", spoof, submit, 422)
+            assert post(addr, "enqueue", job, submit)["status"] == "enqueued"
+
+            deadline = time.monotonic() + 30
+            rres = None
+            while time.monotonic() < deadline:
+                assert daemon.poll() is None, f"worker daemon exited early: {daemon.returncode}"
+                rres = post(addr, "status", {"request_id": rid}, submit)
+                if rres["state"] == "completed":
+                    break
+                time.sleep(0.1)
+            assert rres is not None and rres["state"] == "completed", rres
+            rsig = rres["signed"]
+            assert "kid" not in rsig, rsig
+            rmac = hmac.digest(
+                key.encode(), b"pm-verifier-v1\n" + rsig["payload"].encode(), "sha256"
+            )
+            assert hmac.compare_digest(rmac.hex(), rsig["mac"])
+            rreceipt = json.loads(rsig["payload"])
+            assert (
+                rreceipt["capability"] == "lab725:holdout-check"
+                and rreceipt["outcome"] == "passed"
+            ), rreceipt
+            print(rid, rreceipt["outcome"])
+    finally:
+        stop(daemon, expect_clean=True)
+        stop(proc, expect_clean=True)
