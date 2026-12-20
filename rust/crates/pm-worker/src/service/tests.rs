@@ -302,7 +302,11 @@ fn lease_renewer_renews_during_slow_runner_job() {
         "outcome": "passed"
     })
     .to_string();
-    fs::write(&script, format!("#!/bin/sh\nsleep 2\nprintf '%s\\n' '{body}'\n")).unwrap();
+    fs::write(
+        &script,
+        format!("#!/bin/sh\nsleep 2\nprintf '%s\\n' '{body}'\n"),
+    )
+    .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
     let plan_json = json!({

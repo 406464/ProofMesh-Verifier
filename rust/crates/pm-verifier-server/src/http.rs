@@ -350,7 +350,9 @@ mod tests {
     }
 
     fn kid_header(headers: &axum::http::HeaderMap) -> Option<&str> {
-        headers.get(SIGNATURE_KID_HEADER).and_then(|v| v.to_str().ok())
+        headers
+            .get(SIGNATURE_KID_HEADER)
+            .and_then(|v| v.to_str().ok())
     }
 
     async fn send_json(
@@ -551,8 +553,14 @@ mod tests {
         .await;
         assert_eq!(code, Code::OK);
 
-        let (code, _, claimed) =
-            send_json(&router_v1, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+        let (code, _, claimed) = send_json(
+            &router_v1,
+            Method::POST,
+            "/v1/claim",
+            Some(WORKER_TOKEN),
+            None,
+        )
+        .await;
         assert_eq!(code, Code::OK);
         let lease = &claimed["lease"];
 
@@ -623,8 +631,14 @@ mod tests {
         )
         .await;
         assert_eq!(code, Code::OK);
-        let (code, _, claimed2) =
-            send_json(&router_v2, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+        let (code, _, claimed2) = send_json(
+            &router_v2,
+            Method::POST,
+            "/v1/claim",
+            Some(WORKER_TOKEN),
+            None,
+        )
+        .await;
         assert_eq!(code, Code::OK);
         let lease2 = &claimed2["lease"];
         let mut receipt2 = job2;
@@ -670,10 +684,10 @@ mod tests {
         );
 
         // Tampered sidecar fails closed with 500 Internal Server Error.
-        let sidecar = td
-            .path()
-            .join("signed_receipts")
-            .join(format!("{}.json", hex::encode(Sha256::digest(b"rot-job-1"))));
+        let sidecar = td.path().join("signed_receipts").join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(b"rot-job-1"))
+        ));
         std::fs::write(&sidecar, b"{\"payload\":\"{}\",\"mac\":\"00\"}\n").unwrap();
         let (code, _, body) = send_json(
             &router_v2,

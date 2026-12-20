@@ -163,7 +163,9 @@ fn load_config() -> Result<(App, SocketAddr, bool), StartupError> {
         Err(env::VarError::NotUnicode(_)) => return Err(StartupError::InvalidBindAddr),
         Ok(val) => val,
     };
-    let addr: SocketAddr = bind_raw.parse().map_err(|_| StartupError::InvalidBindAddr)?;
+    let addr: SocketAddr = bind_raw
+        .parse()
+        .map_err(|_| StartupError::InvalidBindAddr)?;
     let allow_non_loopback = match env::var("PM_VERIFY_ALLOW_NON_LOOPBACK") {
         Err(env::VarError::NotPresent) => false,
         Err(env::VarError::NotUnicode(_)) => {
@@ -175,8 +177,8 @@ fn load_config() -> Result<(App, SocketAddr, bool), StartupError> {
     };
     validate_bind_addr(addr, allow_non_loopback)?;
 
-    let signer = ReceiptSigner::new(&dir, key.into_bytes(), kid)
-        .map_err(StartupError::InvalidConfig)?;
+    let signer =
+        ReceiptSigner::new(&dir, key.into_bytes(), kid).map_err(StartupError::InvalidConfig)?;
 
     let cfg = Arc::new(Config {
         queue: QueueStore::in_state_dir(&dir),
@@ -271,7 +273,9 @@ async fn run() -> Result<(), StartupError> {
             "pm-verifier-server: warning: binding plaintext HTTP on non-loopback address {addr}"
         );
     }
-    let listener = TcpListener::bind(addr).await.map_err(StartupError::BindFailed)?;
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(StartupError::BindFailed)?;
     let router = build_router(cfg);
     serve(listener, router, shutdown_signal()).await;
     Ok(())
@@ -299,7 +303,12 @@ mod tests {
             let addr: SocketAddr = loopback.parse().unwrap();
             assert!(validate_bind_addr(addr, false).is_ok(), "{loopback}");
         }
-        for exposed in ["0.0.0.0:8791", "[::]:8791", "10.0.0.5:8791", "192.168.1.2:80"] {
+        for exposed in [
+            "0.0.0.0:8791",
+            "[::]:8791",
+            "10.0.0.5:8791",
+            "192.168.1.2:80",
+        ] {
             let addr: SocketAddr = exposed.parse().unwrap();
             assert!(
                 matches!(

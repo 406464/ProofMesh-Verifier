@@ -57,7 +57,10 @@ impl fmt::Display for ServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(msg) => write!(f, "verifier service config error: {msg}"),
-            Self::Signal => write!(f, "verifier service error: failed to install signal handler"),
+            Self::Signal => write!(
+                f,
+                "verifier service error: failed to install signal handler"
+            ),
             Self::Transport => write!(f, "verifier service error: transport failure"),
             Self::Unauthorized => write!(f, "verifier service error: authentication rejected"),
             Self::HttpStatus(code) => write!(f, "verifier service error: HTTP status {code}"),
