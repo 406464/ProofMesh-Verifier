@@ -50,6 +50,7 @@ struct Worker {
     last_seen: u64,
     ready: bool,
     send_memory_mb: bool,
+    client_sets_memory_mb: bool,
     active: Option<Assignment>,
     jobs_completed: u64,
     jobs_failed: u64,
@@ -263,6 +264,7 @@ impl Pool {
         id: &str,
         member_id: Option<String>,
         supports_allow_sorry: bool,
+        client_sets_memory_mb: bool,
     ) -> Result<Response, Code> {
         self.reap();
         let t = now();
@@ -294,6 +296,10 @@ impl Pool {
         if let Some(member) = member_id {
             w.member_id = Some(member);
         }
+        if client_sets_memory_mb {
+            w.client_sets_memory_mb = true;
+            w.send_memory_mb = false;
+        }
         w.last_seen = t;
         if w.active.is_none() {
             let Some(job) = next_job else {
@@ -315,7 +321,7 @@ impl Pool {
             "signatures": j.draft.signatures,
             "allowed_imports": ["Mathlib"],
         });
-        if w.send_memory_mb {
+        if w.send_memory_mb && !w.client_sets_memory_mb {
             body["memory_mb"] = json!(8192);
         }
         if supports_allow_sorry {
@@ -350,7 +356,10 @@ impl Pool {
                 // `validate_lean_plan` for Mathlib (< 8192 MiB), and report
                 // `InfraFault` immediately; flipping `send_memory_mb = true`
                 // makes their very next probe pass with 8192 MiB.
-                if r.outcome == Outcome::InfraFault && !worker.send_memory_mb {
+                if r.outcome == Outcome::InfraFault
+                    && !worker.send_memory_mb
+                    && !worker.client_sets_memory_mb
+                {
                     worker.send_memory_mb = true;
                 }
                 return Err(Code::UNPROCESSABLE_ENTITY);
@@ -489,16 +498,29 @@ async fn enroll(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code>
         .is_some_and(|w| w.ready && now().saturating_sub(w.last_seen) < 120);
     Ok(Json(json!({"worker_id":id,"ready":ready})))
 }
+fn plan_capabilities(h: &HeaderMap) -> (bool, bool) {
+    let mut allow_sorry = false;
+    let mut client_memory_mb = false;
+    for val in h.get_all("x-pm-draft-capabilities").iter() {
+        if let Ok(s) = val.to_str() {
+            for cap in s.split(',').map(str::trim) {
+                if cap == "allow-sorry" {
+                    allow_sorry = true;
+                } else if cap == "client-memory-mb" {
+                    client_memory_mb = true;
+                }
+            }
+        }
+    }
+    (allow_sorry, client_memory_mb)
+}
 async fn plan(State(s): State<App>, h: HeaderMap) -> Result<Response, Code> {
     let (id, member_id) = s.worker(&h).await?;
-    let supports_allow_sorry = h
-        .get("x-pm-draft-capabilities")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|c| c.trim() == "allow-sorry"));
+    let (supports_allow_sorry, client_sets_memory_mb) = plan_capabilities(&h);
     s.pool
         .lock()
         .unwrap()
-        .plan(&id, member_id, supports_allow_sorry)
+        .plan(&id, member_id, supports_allow_sorry, client_sets_memory_mb)
 }
 async fn claim(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let (id, _) = s.worker(&h).await?;
@@ -722,7 +744,9 @@ mod tests {
         let id = job.request.request_id.clone();
         p.pending.push_back(job);
         assert_eq!(
-            p.plan("a", Some("alice".into()), false).unwrap().status(),
+            p.plan("a", Some("alice".into()), false, false)
+                .unwrap()
+                .status(),
             Code::OK
         );
         let a = p.active("a").unwrap();
@@ -736,7 +760,7 @@ mod tests {
         assert!(p.complete("a", invalid).is_err());
         p.complete("a", r.clone()).unwrap();
         assert!(p.complete("a", r).is_err());
-        assert_eq!(p.plan("a", None, false).unwrap().status(), Code::OK);
+        assert_eq!(p.plan("a", None, false, false).unwrap().status(), Code::OK);
         let a = p.active("a").unwrap();
         assert_eq!(a.job.request.request_id, id);
         a.claimed = true;
@@ -747,12 +771,15 @@ mod tests {
         assert_eq!(summary["workers"][0]["member_id"], "alice");
         assert_eq!(summary["workers"][0]["jobs_completed"], 1);
         assert_eq!(summary["workers"][0]["status"], "ONLINE");
-        assert_eq!(p.plan("a", None, false).unwrap().status(), Code::NO_CONTENT);
+        assert_eq!(
+            p.plan("a", None, false, false).unwrap().status(),
+            Code::NO_CONTENT
+        );
     }
     #[test]
     fn failed_probe_never_unlocks_work() {
         let mut p = Pool::default();
-        assert_eq!(p.plan("a", None, false).unwrap().status(), Code::OK);
+        assert_eq!(p.plan("a", None, false, false).unwrap().status(), Code::OK);
         let a = p.active("a").unwrap();
         a.claimed = true;
         let mut r = receipt(a);
@@ -766,7 +793,7 @@ mod tests {
         // A participant-v3.1.0+ worker reports InfraFault when `memory_mb` is omitted
         // on a Mathlib plan, which unlocks `send_memory_mb = true` for its next probe.
         assert_eq!(
-            p.plan("v31-worker", None, false).unwrap().status(),
+            p.plan("v31-worker", None, false, false).unwrap().status(),
             Code::OK
         );
         let a2 = p.active("v31-worker").unwrap();
@@ -784,8 +811,47 @@ mod tests {
             Err(Code::UNPROCESSABLE_ENTITY)
         );
         assert!(p.workers["v31-worker"].send_memory_mb);
-        let resp = p.plan("v31-worker", None, false).unwrap();
+        let resp = p.plan("v31-worker", None, false, false).unwrap();
         assert_eq!(resp.status(), Code::OK);
+
+        // A worker advertising `client-memory-mb` injects memory_mb locally; even after
+        // a transient InfraFault probe the server MUST NOT inject memory_mb (which would
+        // cause a serde duplicate-field failure when combined with the local prefix).
+        assert_eq!(
+            p.plan("v4-worker", None, false, true).unwrap().status(),
+            Code::OK
+        );
+        let a3 = p.active("v4-worker").unwrap();
+        a3.claimed = true;
+        let r3 = Receipt::from_request_and_lease(
+            &a3.job.request,
+            &a3.lease,
+            Outcome::InfraFault,
+            Some(FailureClass::Timeout),
+            false,
+            None,
+        );
+        assert_eq!(p.complete("v4-worker", r3), Err(Code::UNPROCESSABLE_ENTITY));
+        assert!(p.workers["v4-worker"].client_sets_memory_mb);
+        assert!(!p.workers["v4-worker"].send_memory_mb);
+        let resp3 = p.plan("v4-worker", None, false, true).unwrap();
+        assert_eq!(resp3.status(), Code::OK);
+    }
+    #[tokio::test]
+    async fn client_memory_mb_capability_omits_memory_mb_in_plan_body() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-pm-draft-capabilities",
+            "allow-sorry, client-memory-mb".parse().unwrap(),
+        );
+        assert_eq!(plan_capabilities(&h), (true, true));
+        let mut p = Pool::default();
+        let resp = p.plan("v4-body", None, false, true).unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("memory_mb").is_none());
     }
     #[test]
     fn bridge_claim_complete_and_pool_summary_exclude_legacy_from_native_count() {
@@ -802,7 +868,7 @@ mod tests {
         p.pending.push_back(job);
         // Native worker registered via probe first
         assert_eq!(
-            p.plan("deadbeef12345678", Some("volunteer".into()), false)
+            p.plan("deadbeef12345678", Some("volunteer".into()), false, false)
                 .unwrap()
                 .status(),
             Code::OK
@@ -813,7 +879,9 @@ mod tests {
         p.complete("deadbeef12345678", pr).unwrap();
         // Legacy native participant-v3.1 worker MUST NOT claim an allow_sorry draft containing sorry
         assert_eq!(
-            p.plan("deadbeef12345678", None, false).unwrap().status(),
+            p.plan("deadbeef12345678", None, false, false)
+                .unwrap()
+                .status(),
             Code::NO_CONTENT
         );
         let summary_before = p.pool_summary();
