@@ -6,9 +6,13 @@ mod plan;
 #[cfg(test)]
 mod tests;
 
-use self::plan::{dispatch_plan, is_safe_abs_path, load_plan};
+use self::plan::{
+    dispatch_plan, is_safe_abs_path, load_plan, LocalLeanConfig, Plan, RemoteLeanPayload,
+    DEFAULT_LEAN_MEMORY_MB, MAX_LEAN_MEMORY_MB, MAX_REMOTE_PAYLOAD_BYTES, MIN_LEAN_MEMORY_MB,
+};
 use pm_verifier_contract::protocol::{
-    is_valid_identifier, ExecutionLease, FailureClass, Outcome, Receipt, Request,
+    is_valid_identifier, is_valid_sha256_hex, ExecutionLease, FailureClass, Outcome, Receipt,
+    Request,
 };
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -17,7 +21,7 @@ use std::{
     collections::BTreeSet,
     env, fmt,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
@@ -139,7 +143,8 @@ struct ServiceConfig {
     worker_id: String,
     capability: Option<String>,
     environment: Option<String>,
-    plans: PathBuf,
+    plans: Option<PathBuf>,
+    local_lean: Option<LocalLeanConfig>,
     poll_interval: Duration,
     renew_interval: Option<Duration>,
     runner_allowlist: Option<BTreeSet<PathBuf>>,
@@ -200,14 +205,21 @@ impl ServiceConfig {
         }
 
         let plans = match options.plans {
-            Some(p) => p,
-            None => PathBuf::from(
-                env::var_os("PM_VERIFY_PLANS")
-                    .ok_or(ServiceError::Config("missing PM_VERIFY_PLANS"))?,
-            ),
+            Some(p) => Some(p),
+            None => env::var_os("PM_VERIFY_PLANS")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
         };
-        if !is_safe_abs_path(&plans) || !plans.is_dir() {
-            return Err(ServiceError::Config("absolute plans directory required"));
+        if let Some(ref dir) = plans {
+            if !is_safe_abs_path(dir) || !dir.is_dir() {
+                return Err(ServiceError::Config("absolute plans directory required"));
+            }
+        }
+        let local_lean = parse_local_lean_config(optional_env_var)?;
+        if plans.is_none() && local_lean.is_none() {
+            return Err(ServiceError::Config(
+                "PM_VERIFY_PLANS or complete PM_VERIFY_LEAN_* baseline required",
+            ));
         }
 
         let poll_ms = match options.poll_ms {
@@ -256,6 +268,7 @@ impl ServiceConfig {
             capability,
             environment,
             plans,
+            local_lean,
             poll_interval: Duration::from_millis(poll_ms),
             renew_interval: renew_secs.map(Duration::from_secs),
             runner_allowlist,
@@ -272,6 +285,96 @@ fn optional_env_var(name: &'static str) -> Result<Option<String>, ServiceError> 
         Ok(v) if v.is_empty() => Ok(None),
         Ok(v) => Ok(Some(v)),
     }
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_local_lean_config(
+    mut get: impl FnMut(&'static str) -> Result<Option<String>, ServiceError>,
+) -> Result<Option<LocalLeanConfig>, ServiceError> {
+    let lean = get("PM_VERIFY_LEAN_BIN")?;
+    let lake = get("PM_VERIFY_LAKE_BIN")?;
+    let directory = get("PM_VERIFY_LEAN_DIR")?;
+    let toolchain = get("PM_VERIFY_LEAN_TOOLCHAIN")?;
+    let manifest_sha256 = get("PM_VERIFY_LAKE_MANIFEST_SHA256")?;
+    let revision = get("PM_VERIFY_PROJECT_REVISION")?;
+    let timeout_raw = get("PM_VERIFY_LEAN_TIMEOUT_SECS")?;
+    let memory_raw = get("PM_VERIFY_LEAN_MEMORY_MB")?;
+
+    let any = [
+        &lean,
+        &lake,
+        &directory,
+        &toolchain,
+        &manifest_sha256,
+        &revision,
+        &timeout_raw,
+        &memory_raw,
+    ]
+    .iter()
+    .any(|v| v.is_some());
+    if !any {
+        return Ok(None);
+    }
+
+    let lean = PathBuf::from(lean.ok_or(ServiceError::Config("missing PM_VERIFY_LEAN_BIN"))?);
+    let lake = lake.map(PathBuf::from);
+    let directory =
+        PathBuf::from(directory.ok_or(ServiceError::Config("missing PM_VERIFY_LEAN_DIR"))?);
+    let toolchain = toolchain.ok_or(ServiceError::Config("missing PM_VERIFY_LEAN_TOOLCHAIN"))?;
+    let manifest_sha256 = manifest_sha256.ok_or(ServiceError::Config(
+        "missing PM_VERIFY_LAKE_MANIFEST_SHA256",
+    ))?;
+    let revision = revision.ok_or(ServiceError::Config("missing PM_VERIFY_PROJECT_REVISION"))?;
+
+    if !is_safe_abs_path(&lean)
+        || !is_safe_abs_path(&directory)
+        || !directory.is_dir()
+        || !lake.as_deref().is_none_or(is_safe_abs_path)
+    {
+        return Err(ServiceError::Config("invalid local lean path"));
+    }
+    if !is_valid_sha256_hex(&manifest_sha256) || !is_lower_hex(&revision, 40) {
+        return Err(ServiceError::Config("invalid local lean baseline digest"));
+    }
+    let timeout_secs = match timeout_raw {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_LEAN_TIMEOUT_SECS"))?,
+        None => 60,
+    };
+    if !(1..=600).contains(&timeout_secs) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_LEAN_TIMEOUT_SECS out of allowed range [1, 600]",
+        ));
+    }
+    let memory_mb = match memory_raw {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| ServiceError::Config("invalid PM_VERIFY_LEAN_MEMORY_MB"))?,
+        None => DEFAULT_LEAN_MEMORY_MB,
+    };
+    if !(MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&memory_mb) {
+        return Err(ServiceError::Config(
+            "PM_VERIFY_LEAN_MEMORY_MB out of allowed range",
+        ));
+    }
+
+    Ok(Some(LocalLeanConfig {
+        lean,
+        lake,
+        directory,
+        revision,
+        toolchain,
+        manifest_sha256,
+        timeout_secs,
+        memory_mb,
+    }))
 }
 
 fn parse_runner_allowlist_env(
@@ -475,6 +578,59 @@ enum TickOutcome {
     Stopped,
 }
 
+enum RemotePayloadFetch {
+    Found(Box<Plan>),
+    MissingOrInvalid,
+    Error(ServiceError),
+}
+
+fn fetch_remote_lean_payload(
+    client: &Client,
+    cfg: &ServiceConfig,
+    local_lean: &LocalLeanConfig,
+    lease: &ExecutionLease,
+    request: &Request,
+) -> RemotePayloadFetch {
+    let Ok(url) = cfg.base.join("v1/payload") else {
+        return RemotePayloadFetch::Error(ServiceError::Config("invalid payload endpoint"));
+    };
+    let resp = match client
+        .post(url)
+        .bearer_auth(&cfg.token)
+        .json(&json!({
+            "request_id": lease.request_id,
+            "lease_id": lease.lease_id,
+        }))
+        .send()
+    {
+        Ok(resp) => resp,
+        Err(_) => return RemotePayloadFetch::Error(ServiceError::Transport),
+    };
+    match resp.status().as_u16() {
+        200 => {}
+        401 | 403 => return RemotePayloadFetch::Error(ServiceError::Unauthorized),
+        409 => return RemotePayloadFetch::Error(ServiceError::LeaseLost),
+        404 => return RemotePayloadFetch::MissingOrInvalid,
+        code => return RemotePayloadFetch::Error(ServiceError::HttpStatus(code)),
+    }
+    let mut raw = Vec::new();
+    if resp
+        .take(MAX_REMOTE_PAYLOAD_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_REMOTE_PAYLOAD_BYTES
+    {
+        return RemotePayloadFetch::MissingOrInvalid;
+    }
+    let Ok(payload) = serde_json::from_slice::<RemoteLeanPayload>(&raw) else {
+        return RemotePayloadFetch::MissingOrInvalid;
+    };
+    if payload.request != *request {
+        return RemotePayloadFetch::MissingOrInvalid;
+    }
+    RemotePayloadFetch::Found(Box::new(Plan::Lean(local_lean.build_plan(payload))))
+}
+
 fn tick(
     client: &Client,
     cfg: &ServiceConfig,
@@ -533,13 +689,42 @@ fn tick(
         &control,
     );
 
-    let (outcome, failure) = match load_plan(&cfg.plans, &request.request_id) {
-        Some(plan) => dispatch_plan(plan, &request, cfg, &control.cancel),
-        None => (Outcome::InfraFault, Some(FailureClass::Environment)),
+    let local_plan = cfg
+        .plans
+        .as_deref()
+        .and_then(|dir| load_plan(dir, &request.request_id));
+    let mut fetch_error: Option<ServiceError> = None;
+    let plan = match local_plan {
+        Some(plan) => Some(plan),
+        None => match cfg.local_lean.as_ref() {
+            Some(local_lean)
+                if matches!(request.capability.as_str(), "lean4:l1" | "lean4:l1-glue") =>
+            {
+                match fetch_remote_lean_payload(client, cfg, local_lean, &lease, &request) {
+                    RemotePayloadFetch::Found(plan) => Some(*plan),
+                    RemotePayloadFetch::MissingOrInvalid => None,
+                    RemotePayloadFetch::Error(err) => {
+                        fetch_error = Some(err);
+                        None
+                    }
+                }
+            }
+            _ => None,
+        },
+    };
+
+    let (outcome, failure) = match (&fetch_error, plan) {
+        (Some(_), _) => (Outcome::InfraFault, Some(FailureClass::Environment)),
+        (None, Some(plan)) => dispatch_plan(plan, &request, cfg, &control.cancel),
+        (None, None) => (Outcome::InfraFault, Some(FailureClass::Environment)),
     };
 
     control.done.store(true, Ordering::Release);
     let _ = renewer.join();
+
+    if let Some(err) = fetch_error {
+        return Err(err);
+    }
 
     match control.state.load(Ordering::Acquire) {
         RENEW_UNAUTHORIZED => return Err(ServiceError::Unauthorized),

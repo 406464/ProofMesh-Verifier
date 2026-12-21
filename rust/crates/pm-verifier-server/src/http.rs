@@ -1,5 +1,8 @@
 //! Authenticated v1 HTTP queue endpoints, unauthenticated `/healthz`, and safe error mapping.
-use crate::signing::ReceiptSigner;
+use crate::{
+    payload::{LeanPayload, PayloadStore, MAX_LEAN_PAYLOAD_BYTES},
+    signing::ReceiptSigner,
+};
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{
@@ -12,8 +15,8 @@ use axum::{
     Json, Router,
 };
 use pm_verifier_contract::{
-    protocol::{Receipt, Request as Job},
-    queue::{CompleteResult, QueueError, QueueState, QueueStore, TrustPolicy},
+    protocol::{is_valid_identifier, is_valid_lease_id, Receipt, Request as Job},
+    queue::{CompleteResult, JobState, QueueError, QueueState, QueueStore, TrustPolicy},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -30,6 +33,7 @@ pub const SIGNATURE_KID_HEADER: &str = "x-pm-signature-kid";
 
 pub struct Config {
     pub queue: QueueStore,
+    pub payloads: PayloadStore,
     pub signer: ReceiptSigner,
     pub host: [u8; 32],
     pub worker: [u8; 32],
@@ -112,8 +116,8 @@ async fn healthz() -> Json<Value> {
 
 async fn auth(State(cfg): State<App>, req: Request, next: Next) -> Response {
     let expected = match req.uri().path() {
-        "/v1/enqueue" | "/v1/status" => cfg.host,
-        "/v1/claim" | "/v1/renew" | "/v1/complete" => cfg.worker,
+        "/v1/enqueue" | "/v1/enqueue-lean" | "/v1/status" => cfg.host,
+        "/v1/claim" | "/v1/renew" | "/v1/complete" | "/v1/payload" => cfg.worker,
         _ => return Code::NOT_FOUND.into_response(),
     };
     let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
@@ -168,6 +172,81 @@ async fn enqueue(State(cfg): State<App>, Json(job): Json<Job>) -> Result<Json<Va
         c.queue.transact(|q| {
             serde_json::to_value(q.enqueue(job)?)
                 .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))
+        })
+    })
+    .await
+    .map(Json)
+}
+
+async fn enqueue_lean(
+    State(cfg): State<App>,
+    Json(payload): Json<LeanPayload>,
+) -> Result<Json<Value>, ApiError> {
+    if payload.validate().is_err() {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    if payload.request.capability != cfg.cap || payload.request.environment_id != cfg.environment {
+        return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
+    }
+    run_blocking(cfg, move |c| {
+        c.queue.transact(|q| {
+            let request_id = payload.request.request_id.clone();
+            match q.status(&request_id) {
+                Ok(existing) => {
+                    if existing.request != payload.request {
+                        return Err(QueueError::RequestConflict(request_id));
+                    }
+                    if let Some(stored) = c.payloads.load(&existing.request)? {
+                        if stored != payload {
+                            return Err(QueueError::RequestConflict(request_id));
+                        }
+                    } else if matches!(existing.state, JobState::Queued | JobState::Leased) {
+                        c.payloads.store(&payload)?;
+                    }
+                    serde_json::to_value(q.enqueue(payload.request)?)
+                        .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))
+                }
+                Err(QueueError::UnknownJob(_)) => {
+                    c.payloads.store(&payload)?;
+                    match q.enqueue(payload.request) {
+                        Ok(result) => serde_json::to_value(result)
+                            .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}"))),
+                        Err(err) => {
+                            c.payloads.remove(&request_id);
+                            Err(err)
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        })
+    })
+    .await
+    .map(Json)
+}
+
+async fn fetch_payload(
+    State(cfg): State<App>,
+    Json(r): Json<Renew>,
+) -> Result<Json<LeanPayload>, ApiError> {
+    if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
+        return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
+    }
+    run_blocking(cfg, move |c| {
+        c.queue.read(|q| {
+            let view = q.status(&r.request_id)?;
+            let valid_lease = view.state == JobState::Leased
+                && view.active_lease.as_ref().is_some_and(|lease| {
+                    lease.lease_id == r.lease_id
+                        && lease.worker_id == c.worker_id
+                        && lease.expires_at > now()
+                });
+            if !valid_lease {
+                return Err(QueueError::StaleLease(r.request_id));
+            }
+            c.payloads
+                .load(&view.request)?
+                .ok_or(QueueError::UnknownJob(r.request_id))
         })
     })
     .await
@@ -269,12 +348,14 @@ async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json
                 CompleteResult::Completed { receipt } => {
                     let signed = c.signer.sign(receipt)?;
                     c.signer.store_overwrite(&receipt.request_id, &signed)?;
+                    c.payloads.remove(&receipt.request_id);
                 }
                 CompleteResult::Replayed { receipt } => {
                     if c.signer.load(&receipt.request_id, receipt)?.is_none() {
                         let signed = c.signer.sign(receipt)?;
                         c.signer.store_overwrite(&receipt.request_id, &signed)?;
                     }
+                    c.payloads.remove(&receipt.request_id);
                 }
                 CompleteResult::Requeued { .. } => {}
             }
@@ -287,13 +368,19 @@ async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json
 }
 
 pub fn build_router(cfg: App) -> Router {
-    let v1 = Router::new()
+    let small_v1 = Router::new()
         .route("/v1/enqueue", post(enqueue))
         .route("/v1/status", post(status))
         .route("/v1/claim", post(claim))
         .route("/v1/complete", post(complete))
         .route("/v1/renew", post(renew))
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route("/v1/payload", post(fetch_payload))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+    let lean_v1 = Router::new()
+        .route("/v1/enqueue-lean", post(enqueue_lean))
+        .layer(DefaultBodyLimit::max(MAX_LEAN_PAYLOAD_BYTES));
+    let v1 = small_v1
+        .merge(lean_v1)
         .layer(middleware::from_fn_with_state(cfg.clone(), auth))
         .with_state(cfg);
 
@@ -322,6 +409,7 @@ mod tests {
         let signer = ReceiptSigner::new(dir, key.as_bytes().to_vec(), kid).unwrap();
         Arc::new(Config {
             queue: QueueStore::in_state_dir(dir),
+            payloads: PayloadStore::new(dir),
             signer,
             host: Sha256::digest(HOST_TOKEN).into(),
             worker: Sha256::digest(WORKER_TOKEN).into(),
@@ -699,5 +787,190 @@ mod tests {
         .await;
         assert_eq!(code, Code::INTERNAL_SERVER_ERROR);
         assert_eq!(body, json!({ "error": "internal_error" }));
+    }
+
+    #[tokio::test]
+    async fn enqueue_lean_and_lease_bound_payload_lifecycle() {
+        let td = tempfile::tempdir().unwrap();
+        let router = build_router(test_app(td.path(), KEY_V1, Some("key-v1")));
+        let source = "import Init\ntheorem goal : True := by trivial\n";
+        let digest = hex::encode(Sha256::digest(source.as_bytes()));
+        let mut req = sample_job("lean-payload-1", 'a');
+        req["content_sha256"] = json!(digest);
+        let payload = json!({
+            "request": req,
+            "source": source,
+            "signatures": ["theorem goal : True"],
+            "allowed_imports": ["Init"]
+        });
+
+        // Cross-role auth rejected.
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(WORKER_TOKEN),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::UNAUTHORIZED);
+
+        // Executable path injection rejected by deny_unknown_fields.
+        let mut injected = payload.clone();
+        injected["lean"] = json!("/bin/sh");
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(injected),
+        )
+        .await;
+        assert_eq!(code, Code::UNPROCESSABLE_ENTITY);
+
+        // Enqueue and idempotent replay succeed.
+        let (code, _, res) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(res["status"], "enqueued");
+
+        let (code, _, res) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(res["status"], "replayed");
+
+        // Divergent signatures under same request_id fail closed with 409.
+        let mut divergent = payload.clone();
+        divergent["signatures"] = json!(["theorem other : True"]);
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue-lean",
+            Some(HOST_TOKEN),
+            Some(divergent),
+        )
+        .await;
+        assert_eq!(code, Code::CONFLICT);
+
+        // Worker cannot read payload before claiming a lease.
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/payload",
+            Some(WORKER_TOKEN),
+            Some(json!({
+                "request_id": "lean-payload-1",
+                "lease_id": "lease-0000000000000001"
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::CONFLICT);
+
+        // Claim and fetch payload with matching active lease.
+        let (code, _, claimed) =
+            send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+        assert_eq!(code, Code::OK);
+        let lease = &claimed["lease"];
+
+        let (code, _, fetched) = send_json(
+            &router,
+            Method::POST,
+            "/v1/payload",
+            Some(WORKER_TOKEN),
+            Some(json!({
+                "request_id": "lean-payload-1",
+                "lease_id": lease["lease_id"]
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(fetched["source"], source);
+        assert_eq!(fetched["signatures"], json!(["theorem goal : True"]));
+        assert_eq!(fetched["allowed_imports"], json!(["Init"]));
+
+        // Host token cannot read /v1/payload; wrong lease_id returns 409.
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/payload",
+            Some(HOST_TOKEN),
+            Some(json!({
+                "request_id": "lean-payload-1",
+                "lease_id": lease["lease_id"]
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::UNAUTHORIZED);
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/payload",
+            Some(WORKER_TOKEN),
+            Some(json!({
+                "request_id": "lean-payload-1",
+                "lease_id": "lease-ffffffffffffffff"
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::CONFLICT);
+
+        // Completing removes payload sidecar and invalidates further reads.
+        let mut receipt = req;
+        receipt.as_object_mut().unwrap().extend(
+            json!({
+                "lease_id": lease["lease_id"],
+                "worker_id": "worker-1",
+                "epoch": lease["epoch"],
+                "attempt": lease["attempt"],
+                "outcome": "passed",
+                "trusted": true
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/complete",
+            Some(WORKER_TOKEN),
+            Some(receipt),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+
+        let sidecar = td.path().join("lean_payloads").join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(b"lean-payload-1"))
+        ));
+        assert!(
+            !sidecar.exists(),
+            "completed payload sidecar must be pruned"
+        );
+
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/payload",
+            Some(WORKER_TOKEN),
+            Some(json!({
+                "request_id": "lean-payload-1",
+                "lease_id": lease["lease_id"]
+            })),
+        )
+        .await;
+        assert_eq!(code, Code::CONFLICT);
     }
 }

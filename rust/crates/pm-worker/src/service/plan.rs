@@ -30,6 +30,10 @@ use std::{
 
 const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 60;
 const MAX_LEAN_TIMEOUT_SECS: u64 = 600;
+pub(super) const DEFAULT_LEAN_MEMORY_MB: u32 = 1024;
+pub(super) const MIN_LEAN_MEMORY_MB: u32 = 256;
+pub(super) const MAX_LEAN_MEMORY_MB: u32 = 32_768;
+pub(super) const MAX_REMOTE_PAYLOAD_BYTES: u64 = 2_621_440;
 const DEFAULT_RUNNER_TIMEOUT_SECS: u64 = 60;
 const MAX_RUNNER_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_RUNNER_OUTPUT_BYTES: usize = 65_536;
@@ -78,10 +82,60 @@ pub(super) struct LeanPlan {
     pub(super) manifest_sha256: String,
     #[serde(default = "default_lean_timeout")]
     pub(super) timeout_secs: u64,
+    #[serde(default = "default_lean_memory_mb")]
+    pub(super) memory_mb: u32,
 }
 
 fn default_lean_timeout() -> u64 {
     DEFAULT_LEAN_TIMEOUT_SECS
+}
+
+fn default_lean_memory_mb() -> u32 {
+    DEFAULT_LEAN_MEMORY_MB
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RemoteLeanPayload {
+    pub(super) request: Request,
+    pub(super) source: String,
+    pub(super) signatures: Vec<String>,
+    #[serde(default)]
+    pub(super) allowed_imports: BTreeSet<String>,
+    #[serde(default)]
+    pub(super) target_module: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct LocalLeanConfig {
+    pub(super) lean: PathBuf,
+    pub(super) lake: Option<PathBuf>,
+    pub(super) directory: PathBuf,
+    pub(super) revision: String,
+    pub(super) toolchain: String,
+    pub(super) manifest_sha256: String,
+    pub(super) timeout_secs: u64,
+    pub(super) memory_mb: u32,
+}
+
+impl LocalLeanConfig {
+    pub(super) fn build_plan(&self, payload: RemoteLeanPayload) -> LeanPlan {
+        LeanPlan {
+            request: payload.request,
+            source: payload.source,
+            signatures: payload.signatures,
+            allowed_imports: payload.allowed_imports,
+            lake: self.lake.clone(),
+            target_module: payload.target_module,
+            lean: self.lean.clone(),
+            directory: self.directory.clone(),
+            revision: self.revision.clone(),
+            toolchain: self.toolchain.clone(),
+            manifest_sha256: self.manifest_sha256.clone(),
+            timeout_secs: self.timeout_secs,
+            memory_mb: self.memory_mb,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -130,6 +184,7 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         && is_safe_abs_path(&plan.directory)
         && plan.lake.as_deref().is_none_or(is_safe_abs_path)
         && (1..=MAX_LEAN_TIMEOUT_SECS).contains(&plan.timeout_secs)
+        && (MIN_LEAN_MEMORY_MB..=MAX_LEAN_MEMORY_MB).contains(&plan.memory_mb)
         && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
 }
 
@@ -144,7 +199,7 @@ fn execute_lean(plan: &LeanPlan, cancel: &AtomicBool) -> (Outcome, Option<Failur
             lake_manifest_sha256: &plan.manifest_sha256,
             project_revision: &plan.revision,
         },
-        memory_mb: 1024,
+        memory_mb: plan.memory_mb,
         threads: 1,
         limits: Limits {
             timeout: Duration::from_secs(plan.timeout_secs),
