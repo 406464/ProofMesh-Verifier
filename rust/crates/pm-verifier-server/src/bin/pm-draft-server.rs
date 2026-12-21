@@ -48,6 +48,7 @@ struct DraftResult {
 struct Worker {
     last_seen: u64,
     ready: bool,
+    legacy_no_memory_mb: bool,
     active: Option<Assignment>,
 }
 struct Assignment {
@@ -297,8 +298,10 @@ impl Pool {
             "source": j.draft.source,
             "signatures": j.draft.signatures,
             "allowed_imports": ["Mathlib"],
-            "memory_mb": 8192,
         });
+        if !w.legacy_no_memory_mb {
+            body["memory_mb"] = json!(8192);
+        }
         if supports_allow_sorry {
             body["allow_sorry"] = json!(j.draft.allow_sorry);
         }
@@ -323,6 +326,12 @@ impl Pool {
         if job.probe {
             worker.ready = r.outcome == Outcome::Passed;
             if !worker.ready {
+                // Pre-615ade4 participant containers use `deny_unknown_fields` on
+                // `LeanPlan` without a `memory_mb` field and report `InfraFault`
+                // on the initial probe. Fall back to omitting `memory_mb` for them.
+                if r.outcome == Outcome::InfraFault && !worker.legacy_no_memory_mb {
+                    worker.legacy_no_memory_mb = true;
+                }
                 return Err(Code::UNPROCESSABLE_ENTITY);
             }
         } else if r.outcome == Outcome::InfraFault && job.attempt < 3 {
@@ -679,7 +688,28 @@ mod tests {
         r.failure_class = Some(pm_verifier_contract::protocol::FailureClass::ProofRejected);
         assert_eq!(p.complete("a", r), Err(Code::UNPROCESSABLE_ENTITY));
         assert!(!p.workers["a"].ready);
+        assert!(!p.workers["a"].legacy_no_memory_mb);
         assert!(p.results.is_empty());
+
+        // An InfraFault probe triggers legacy_no_memory_mb fallback for pre-615ade4 containers.
+        assert_eq!(p.plan("legacy-v30", false).unwrap().status(), Code::OK);
+        let a2 = p.active("legacy-v30").unwrap();
+        a2.claimed = true;
+        let r2 = Receipt::from_request_and_lease(
+            &a2.job.request,
+            &a2.lease,
+            Outcome::InfraFault,
+            Some(FailureClass::Environment),
+            false,
+            None,
+        );
+        assert_eq!(
+            p.complete("legacy-v30", r2),
+            Err(Code::UNPROCESSABLE_ENTITY)
+        );
+        assert!(p.workers["legacy-v30"].legacy_no_memory_mb);
+        let resp = p.plan("legacy-v30", false).unwrap();
+        assert_eq!(resp.status(), Code::OK);
     }
     #[test]
     fn bridge_claim_complete_and_pool_summary_exclude_legacy_from_native_count() {

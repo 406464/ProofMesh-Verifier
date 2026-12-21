@@ -919,23 +919,27 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
                                 .get("worker_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("draft-worker");
+                            let ready = item.get("ready").and_then(Value::as_bool).unwrap_or(true);
                             let busy = item.get("busy").and_then(Value::as_bool).unwrap_or(false);
                             let seen = item.get("last_seen").and_then(Value::as_u64).unwrap_or(now);
                             draft_workers += 1;
-                            total_slots += 1;
-                            if busy {
-                                busy_slots += 1;
+                            if ready {
+                                total_slots += 1;
+                                if busy {
+                                    busy_slots += 1;
+                                }
                             }
                             workers.push(json!({
                                 "worker_id": wid,
                                 "member_id": "volunteer-draft",
-                                "status": "ONLINE",
+                                "status": if ready { "ONLINE" } else { "PROBING" },
+                                "ready": ready,
                                 "trusted": false,
                                 "participant_shared_drafts": true,
-                                "active_jobs": if busy { 1 } else { 0 },
+                                "active_jobs": if ready && busy { 1 } else { 0 },
                                 "max_concurrency": 1,
                                 "worker_version": "participant-v3.1",
-                                "health_status": "HEALTHY",
+                                "health_status": if ready { "HEALTHY" } else { "STARTING" },
                                 "last_heartbeat_at": seen as f64,
                             }));
                         }
