@@ -728,12 +728,14 @@ name = "pm-verifier-server"
 version = "3.3.0"
 dependencies = [
  "axum",
+ "getrandom 0.2.17",
  "hex",
  "hmac",
  "hyper",
  "hyper-util",
  "libc",
  "pm-verifier-contract",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
