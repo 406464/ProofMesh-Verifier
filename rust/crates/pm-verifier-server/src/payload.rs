@@ -1,0 +1,321 @@
+//! Hardened sidecar storage for data-only Lean payloads (`POST /v1/enqueue-lean`,
+//! `POST /v1/payload`). Only source, frozen declarations, and import allowlists
+//! cross the network; executable and workspace paths stay pinned on the worker.
+use pm_verifier_contract::{
+    protocol::{is_valid_sha256_hex, Request},
+    queue::QueueError,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::{self, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SIGNATURES: usize = 128;
+const MAX_SIGNATURE_BYTES: usize = 16_384;
+const MAX_ALLOWED_IMPORTS: usize = 256;
+const MAX_MODULE_NAME_BYTES: usize = 256;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeanPayload {
+    pub request: Request,
+    pub source: String,
+    pub signatures: Vec<String>,
+    #[serde(default)]
+    pub allowed_imports: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_module: Option<String>,
+}
+
+fn is_valid_module_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_MODULE_NAME_BYTES
+        && name.split('.').all(|part| {
+            let mut bytes = part.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+impl LeanPayload {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.request.validate().map_err(|_| "invalid request")?;
+        if !matches!(
+            self.request.capability.as_str(),
+            "lean4:l1" | "lean4:l1-glue"
+        ) {
+            return Err("unsupported capability for lean payload");
+        }
+        if self.source.is_empty()
+            || self.source.len() > MAX_SOURCE_BYTES
+            || self.source.as_bytes().contains(&0)
+        {
+            return Err("invalid lean source");
+        }
+        let digest = hex::encode(Sha256::digest(self.source.as_bytes()));
+        if !is_valid_sha256_hex(&digest) || digest != self.request.content_sha256 {
+            return Err("source sha256 mismatch");
+        }
+        if self.signatures.is_empty()
+            || self.signatures.len() > MAX_SIGNATURES
+            || self.signatures.iter().any(|sig| {
+                sig.trim().is_empty()
+                    || sig.len() > MAX_SIGNATURE_BYTES
+                    || sig.as_bytes().contains(&0)
+            })
+        {
+            return Err("invalid signatures");
+        }
+        if self.allowed_imports.len() > MAX_ALLOWED_IMPORTS
+            || !self.allowed_imports.iter().all(|m| is_valid_module_name(m))
+        {
+            return Err("invalid allowed_imports");
+        }
+        if !self
+            .target_module
+            .as_deref()
+            .is_none_or(is_valid_module_name)
+        {
+            return Err("invalid target_module");
+        }
+        Ok(())
+    }
+}
+
+pub struct PayloadStore {
+    dir: PathBuf,
+}
+
+impl PayloadStore {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            dir: state_dir.join("lean_payloads"),
+        }
+    }
+
+    fn payload_path(&self, request_id: &str) -> PathBuf {
+        self.dir.join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(request_id.as_bytes()))
+        ))
+    }
+
+    pub fn store(&self, payload: &LeanPayload) -> Result<(), QueueError> {
+        let mut bytes = serde_json::to_vec(payload)
+            .map_err(|e| QueueError::Io(format!("serialize lean payload: {e}")))?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_LEAN_PAYLOAD_BYTES {
+            return Err(QueueError::Protocol(
+                "serialized lean payload exceeds limit".into(),
+            ));
+        }
+        atomic_write_bytes(&self.payload_path(&payload.request.request_id), &bytes)
+    }
+
+    pub fn load(&self, expected: &Request) -> Result<Option<LeanPayload>, QueueError> {
+        let path = self.payload_path(&expected.request_id);
+        let Some(file) = open_sidecar_file(&path)? else {
+            return Ok(None);
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| QueueError::Io(format!("stat lean payload: {e}")))?;
+        if !meta.is_file() {
+            return Err(QueueError::CorruptState(
+                "lean payload entry is not a regular file".into(),
+            ));
+        }
+        if meta.len() > MAX_LEAN_PAYLOAD_BYTES as u64 {
+            return Err(QueueError::CorruptState(
+                "lean payload exceeds size limit".into(),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_LEAN_PAYLOAD_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| QueueError::Io(format!("read lean payload: {e}")))?;
+        if raw.len() > MAX_LEAN_PAYLOAD_BYTES {
+            return Err(QueueError::CorruptState(
+                "lean payload exceeded size limit while reading".into(),
+            ));
+        }
+        let payload: LeanPayload = serde_json::from_slice(&raw)
+            .map_err(|e| QueueError::CorruptState(format!("parse lean payload: {e}")))?;
+        if payload.request != *expected || payload.validate().is_err() {
+            return Err(QueueError::CorruptState(
+                "lean payload diverges from queue request".into(),
+            ));
+        }
+        Ok(Some(payload))
+    }
+
+    pub fn remove(&self, request_id: &str) {
+        let _ = fs::remove_file(self.payload_path(request_id));
+    }
+}
+
+fn open_sidecar_file(path: &Path) -> Result<Option<fs::File>, QueueError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match opts.open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => Err(QueueError::CorruptState(
+            "lean payload entry is a symlink".into(),
+        )),
+        Err(err) => Err(QueueError::Io(format!("open lean payload: {err}"))),
+    }
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), QueueError> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|e| QueueError::Io(format!("create lean_payloads dir: {e}")))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| QueueError::Io("lean payload path has no file name".into()))?;
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    let (temp_path, mut file) = loop {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists && attempt < 32 => {
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(QueueError::Io(format!(
+                    "create lean payload temp file: {err}"
+                )));
+            }
+        }
+    };
+
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(QueueError::Io(format!("write/sync lean payload: {err}")));
+    }
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(QueueError::Io(format!("rename lean payload: {err}")));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = fs::File::open(parent.unwrap_or_else(|| Path::new("."))) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    fn sample_payload(request_id: &str, source: &str) -> LeanPayload {
+        LeanPayload {
+            request: Request {
+                schema_version: 1,
+                request_id: request_id.into(),
+                project_id: "alpha".into(),
+                bench_id: "lean4-proof".into(),
+                manifest_version: "1".into(),
+                work_id: "w-1".into(),
+                work_version: 1,
+                delivery_id: "d-1".into(),
+                capability: "lean4:l1".into(),
+                environment_id: "lean436".into(),
+                content_sha256: hex::encode(Sha256::digest(source.as_bytes())),
+            },
+            source: source.into(),
+            signatures: vec!["theorem goal : True".into()],
+            allowed_imports: BTreeSet::from(["Init".into(), "Mathlib".into()]),
+            target_module: None,
+        }
+    }
+
+    #[test]
+    fn sidecar_permissions_symlink_rejection_and_cleanup() {
+        let td = tempfile::tempdir().unwrap();
+        let store = PayloadStore::new(td.path());
+        let payload = sample_payload("payload-job-1", "theorem goal : True := by trivial\n");
+        payload.validate().unwrap();
+        store.store(&payload).unwrap();
+
+        let dir_mode = fs::metadata(&store.dir).unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let path = store.payload_path(&payload.request.request_id);
+        let file_mode = fs::metadata(&path).unwrap().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(store.load(&payload.request).unwrap(), Some(payload.clone()));
+
+        let target = td.path().join("target.json");
+        fs::write(&target, b"{}").unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(matches!(
+            store.load(&payload.request),
+            Err(QueueError::CorruptState(_))
+        ));
+
+        store.remove(&payload.request.request_id);
+        assert_eq!(store.load(&payload.request).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_hash_mismatch_and_unknown_executable_fields() {
+        let mut bad = sample_payload("bad-hash", "theorem goal : True := by trivial\n");
+        bad.source = "theorem goal : True := by decide\n".into();
+        assert!(bad.validate().is_err());
+
+        let with_lean_path = serde_json::json!({
+            "request": bad.request,
+            "source": "theorem goal : True := by trivial\n",
+            "signatures": ["theorem goal : True"],
+            "lean": "/bin/sh"
+        });
+        assert!(serde_json::from_value::<LeanPayload>(with_lean_path).is_err());
+    }
+}

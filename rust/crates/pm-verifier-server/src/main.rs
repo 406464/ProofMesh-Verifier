@@ -4,10 +4,12 @@
 //! jobs or inspect arbitrary status. Plaintext binding to non-loopback
 //! addresses is refused unless `PM_VERIFY_ALLOW_NON_LOOPBACK=1` is set.
 mod http;
+mod payload;
 mod signing;
 
 use crate::{
     http::{build_router, App, Config},
+    payload::PayloadStore,
     signing::ReceiptSigner,
 };
 use axum::Router;
@@ -182,6 +184,7 @@ fn load_config() -> Result<(App, SocketAddr, bool), StartupError> {
 
     let cfg = Arc::new(Config {
         queue: QueueStore::in_state_dir(&dir),
+        payloads: PayloadStore::new(&dir),
         signer,
         host: Sha256::digest(host).into(),
         worker: Sha256::digest(worker).into(),
@@ -343,6 +346,7 @@ mod tests {
         .unwrap();
         let cfg = Arc::new(Config {
             queue: QueueStore::in_state_dir(td.path()),
+            payloads: PayloadStore::new(td.path()),
             signer,
             host: Sha256::digest("host-token-0123456789abcdef0123456789").into(),
             worker: Sha256::digest("worker-token-0123456789abcdef01234567").into(),
