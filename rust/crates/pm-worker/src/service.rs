@@ -713,10 +713,10 @@ fn tick(
         },
     };
 
-    let (outcome, failure) = match (&fetch_error, plan) {
-        (Some(_), _) => (Outcome::InfraFault, Some(FailureClass::Environment)),
+    let (outcome, failure, detail) = match (&fetch_error, plan) {
+        (Some(_), _) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
         (None, Some(plan)) => dispatch_plan(plan, &request, cfg, &control.cancel),
-        (None, None) => (Outcome::InfraFault, Some(FailureClass::Environment)),
+        (None, None) => (Outcome::InfraFault, Some(FailureClass::Environment), None),
     };
 
     control.done.store(true, Ordering::Release);
@@ -741,7 +741,7 @@ fn tick(
         outcome,
         failure,
         matches!(outcome, Outcome::Passed | Outcome::Failed),
-        None,
+        detail,
     );
     let complete_resp = client
         .post(complete_url)

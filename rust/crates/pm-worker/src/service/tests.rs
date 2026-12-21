@@ -807,6 +807,7 @@ fn local_lean_config_rejects_partial_or_invalid_and_accepts_full_baseline() {
         signatures: vec!["theorem goal : True".into()],
         allowed_imports: ["Mathlib".to_owned()].into_iter().collect(),
         target_module: None,
+        allow_sorry: false,
     };
     let local = LocalLeanConfig {
         lean: PathBuf::from("/opt/lean/bin/lean"),
