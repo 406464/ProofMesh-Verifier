@@ -12,7 +12,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use pm_verifier_contract::protocol::{ExecutionLease, FailureClass, Outcome, Receipt, Request};
+use pm_verifier_contract::protocol::{
+    ExecutionLease, FailureClass, Outcome, Receipt, Request, MAX_DETAIL_LEN,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -34,7 +36,6 @@ const MAX_ACTIVE_JOBS: usize = 2048;
 const MAX_CLAIM_WAIT_SECS: f64 = 25.0;
 const CLAIM_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_DETAIL_SUMMARY: usize = 512;
 
 type App = Arc<BridgeServer>;
 
@@ -128,6 +129,8 @@ struct DraftBridgeClaimReply {
     signatures: Vec<String>,
     #[serde(default)]
     allowed_imports: Vec<String>,
+    #[serde(default)]
+    allow_sorry: bool,
 }
 
 fn now_secs() -> u64 {
@@ -221,6 +224,46 @@ fn parse_health_auth(health: &Value) -> Result<CallerAuth, Code> {
     })
 }
 
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_owned()
+}
+
+fn extract_legacy_detail(result: &Map<String, Value>) -> Option<String> {
+    let diag = result
+        .get("diagnostic")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let errors = result
+        .get("errors")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|s| !s.is_empty());
+    let digest = result
+        .get("lean_error_digest")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    diag.or(errors)
+        .or(digest)
+        .map(|s| truncate_utf8_bytes(&s, MAX_DETAIL_LEN))
+}
 fn classify_legacy_result(
     result: &Map<String, Value>,
 ) -> Result<(Outcome, Option<FailureClass>, Option<String>), Code> {
@@ -246,17 +289,7 @@ fn classify_legacy_result(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let detail = result
-        .get("lean_error_digest")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            result
-                .get("diagnostic")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        })
-        .map(|s| s.chars().take(MAX_DETAIL_SUMMARY).collect::<String>());
+    let detail = extract_legacy_detail(result);
 
     if ok && guard_ok && compiler_checked {
         return Ok((Outcome::Passed, None, None));
@@ -281,40 +314,43 @@ fn classify_legacy_result(
     Ok((Outcome::Failed, Some(FailureClass::ProofRejected), detail))
 }
 
-fn job_wire_json(
-    job_id: &str,
-    worker_id: &str,
-    lease: &ExecutionLease,
-    source: &str,
-    signatures: &[String],
-    allowed_imports: &[String],
-    target_module: Option<&str>,
-) -> Value {
+struct WireJobSpec<'a> {
+    job_id: &'a str,
+    worker_id: &'a str,
+    lease: &'a ExecutionLease,
+    source: &'a str,
+    signatures: &'a [String],
+    allowed_imports: &'a [String],
+    target_module: Option<&'a str>,
+    allow_sorry: bool,
+}
+
+fn job_wire_json(spec: &WireJobSpec<'_>) -> Value {
     let now = now_f64();
-    let expires = lease.expires_at as f64;
-    let imports: Vec<String> = if allowed_imports.is_empty() {
+    let expires = spec.lease.expires_at as f64;
+    let imports: Vec<String> = if spec.allowed_imports.is_empty() {
         vec!["Init".into(), "Mathlib".into()]
     } else {
-        allowed_imports.to_vec()
+        spec.allowed_imports.to_vec()
     };
     json!({
-        "job_id": job_id,
+        "job_id": spec.job_id,
         "kind": "L1",
         "backend": "lean",
         "job_class": "SHORT",
         "memory_tier": "8g",
-        "source": source,
-        "expected_signature": signatures.join("\n"),
-        "allow_sorry": false,
-        "target_module": target_module,
+        "source": spec.source,
+        "expected_signature": spec.signatures.join("\n"),
+        "allow_sorry": spec.allow_sorry,
+        "target_module": spec.target_module,
         "allowed_imports": imports,
         "required_imports": [],
         "required_modules": [],
-        "overlay_modules": {},
+        "overlay_modules": [],
         "overlay_profile": Value::Null,
         "audit_target": Value::Null,
-        "worker_id": worker_id,
-        "lease_epoch": lease.epoch as i32,
+        "worker_id": spec.worker_id,
+        "lease_epoch": spec.lease.epoch as i32,
         "lease_expires_at": expires,
         "lease_ttl": (expires - now).max(1.0),
     })
@@ -580,15 +616,16 @@ async fn legacy_claim_job(
                 if let Some((request, lease, payload)) = s.claim_trusted_once(trusted_up).await? {
                     let job_id = random_job_id();
                     let imports: Vec<String> = payload.allowed_imports.into_iter().collect();
-                    let wire = job_wire_json(
-                        &job_id,
-                        &worker_id,
-                        &lease,
-                        &payload.source,
-                        &payload.signatures,
-                        &imports,
-                        payload.target_module.as_deref(),
-                    );
+                    let wire = job_wire_json(&WireJobSpec {
+                        job_id: &job_id,
+                        worker_id: &worker_id,
+                        lease: &lease,
+                        source: &payload.source,
+                        signatures: &payload.signatures,
+                        allowed_imports: &imports,
+                        target_module: payload.target_module.as_deref(),
+                        allow_sorry: false,
+                    });
                     let mut st = s.state.lock().unwrap();
                     let now = now_secs();
                     st.reap(now);
@@ -613,17 +650,19 @@ async fn legacy_claim_job(
 
         // 2) Draft callers (and idle trusted callers) claim from pm-draft-server (:8792).
         if let Some(draft_up) = &s.draft {
-            if let Some(claimed) = s.claim_draft_once(draft_up, &draft_worker_key).await? {
-                let job_id = random_job_id();
-                let wire = job_wire_json(
-                    &job_id,
-                    &worker_id,
-                    &claimed.lease,
-                    &claimed.source,
-                    &claimed.signatures,
-                    &claimed.allowed_imports,
-                    None,
-                );
+            let job_id = random_job_id();
+            let draft_slot_key = format!("{draft_worker_key}-{}", &job_id[3..11]);
+            if let Some(claimed) = s.claim_draft_once(draft_up, &draft_slot_key).await? {
+                let wire = job_wire_json(&WireJobSpec {
+                    job_id: &job_id,
+                    worker_id: &worker_id,
+                    lease: &claimed.lease,
+                    source: &claimed.source,
+                    signatures: &claimed.signatures,
+                    allowed_imports: &claimed.allowed_imports,
+                    target_module: None,
+                    allow_sorry: claimed.allow_sorry,
+                });
                 let mut st = s.state.lock().unwrap();
                 let now = now_secs();
                 st.reap(now);
@@ -634,7 +673,7 @@ async fn legacy_claim_job(
                             target: JobTarget::Draft,
                             member_id: caller.member_id,
                             worker_id,
-                            draft_worker_key,
+                            draft_worker_key: draft_slot_key,
                             lease_epoch: claimed.lease.epoch as i32,
                             request: claimed.request,
                             lease: claimed.lease,
@@ -776,10 +815,7 @@ async fn legacy_job_complete(
         outcome,
         failure_class,
         trusted_flag,
-        match job.target {
-            JobTarget::Trusted => detail,
-            JobTarget::Draft => None,
-        },
+        detail,
     );
 
     match job.target {
@@ -1369,6 +1405,8 @@ mod tests {
         let tval: Value = serde_json::from_slice(&tbytes).unwrap();
         let job_id = tval["job"]["job_id"].as_str().unwrap().to_string();
         assert_eq!(tval["job"]["expected_signature"], "theorem t : True");
+        assert_eq!(tval["job"]["allow_sorry"], false);
+        assert_eq!(tval["job"]["overlay_modules"], json!([]));
 
         let hb = app
             .clone()
@@ -1414,5 +1452,32 @@ mod tests {
             .unwrap();
         assert_eq!(comp.status(), Code::OK);
         assert_eq!(*completed_outcome.lock().unwrap(), Some(Outcome::Passed));
+    }
+
+    #[test]
+    fn classify_legacy_result_extracts_diagnostic_or_errors_detail() {
+        let m1 = json!({
+            "ok": false,
+            "guard_ok": true,
+            "compiler_checked": true,
+            "diagnostic": "/tmp/proof.lean:3:2: error: unknown tactic",
+            "lean_error_digest": "short digest"
+        });
+        let (o1, fc1, d1) = classify_legacy_result(m1.as_object().unwrap()).unwrap();
+        assert_eq!(o1, Outcome::Failed);
+        assert_eq!(fc1, Some(FailureClass::ProofRejected));
+        assert_eq!(
+            d1.as_deref(),
+            Some("/tmp/proof.lean:3:2: error: unknown tactic")
+        );
+
+        let m2 = json!({
+            "ok": false,
+            "guard_ok": true,
+            "compiler_checked": true,
+            "errors": ["line 1 error", "line 2 error"]
+        });
+        let (_, _, d2) = classify_legacy_result(m2.as_object().unwrap()).unwrap();
+        assert_eq!(d2.as_deref(), Some("line 1 error\nline 2 error"));
     }
 }

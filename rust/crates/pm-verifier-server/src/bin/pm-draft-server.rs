@@ -8,7 +8,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use pm_verifier_contract::protocol::{format_lease_id, ExecutionLease, Outcome, Receipt, Request};
+use pm_verifier_contract::protocol::{
+    format_lease_id, ExecutionLease, FailureClass, Outcome, Receipt, Request,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -32,7 +34,15 @@ struct Server {
 struct Pool {
     workers: HashMap<String, Worker>,
     pending: VecDeque<Job>,
-    results: HashMap<String, (Outcome, u64)>,
+    results: HashMap<String, DraftResult>,
+    last_bridge_claim_at: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftResult {
+    outcome: Outcome,
+    failure_class: Option<FailureClass>,
+    detail: Option<String>,
+    completed_at: u64,
 }
 #[derive(Default)]
 struct Worker {
@@ -50,6 +60,8 @@ struct Assignment {
 struct Draft {
     source: String,
     signatures: Vec<String>,
+    #[serde(default)]
+    allow_sorry: bool,
 }
 struct Job {
     request: Request,
@@ -57,6 +69,25 @@ struct Job {
     probe: bool,
     created: u64,
     attempt: u32,
+    failed_workers: Vec<String>,
+}
+
+fn contains_sorry_word(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    source.match_indices("sorry").any(|(pos, _)| {
+        (pos == 0 || !word(bytes[pos - 1])) && bytes.get(pos + 5).is_none_or(|b| !word(*b))
+    })
+}
+
+fn worker_family_key(id: &str) -> &str {
+    // `legacy-<24hex>-<8hex>` -> `legacy-<24hex>` so retries prefer another worker.
+    if let Some(rest) = id.strip_prefix("legacy-") {
+        if let Some((base, _)) = rest.split_once('-') {
+            return &id[..7 + base.len()];
+        }
+    }
+    id
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -91,6 +122,7 @@ impl Job {
             probe,
             created: now(),
             attempt: 0,
+            failed_workers: Vec::new(),
         }
     }
     fn probe() -> Self {
@@ -99,6 +131,7 @@ impl Job {
             Draft {
                 source: format!("{signature} := by decide\n"),
                 signatures: vec![signature],
+                allow_sorry: false,
             },
             true,
         )
@@ -178,12 +211,13 @@ struct BridgeClaimedJob {
     lease: ExecutionLease,
     source: String,
     signatures: Vec<String>,
+    allow_sorry: bool,
 }
 impl Pool {
     fn reap(&mut self) {
         let t = now();
         self.results
-            .retain(|_, (_, ts)| t.saturating_sub(*ts) < 1800);
+            .retain(|_, res| t.saturating_sub(res.completed_at) < 1800);
         for w in self.workers.values_mut() {
             if w.active.as_ref().is_some_and(|a| a.lease.expires_at <= t) {
                 let job = w.active.take().unwrap().job;
@@ -191,8 +225,15 @@ impl Pool {
                     if job.attempt < 3 {
                         self.pending.push_front(job);
                     } else {
-                        self.results
-                            .insert(job.request.request_id, (Outcome::InfraFault, t));
+                        self.results.insert(
+                            job.request.request_id,
+                            DraftResult {
+                                outcome: Outcome::InfraFault,
+                                failure_class: Some(FailureClass::Timeout),
+                                detail: Some("draft verification lease expired".into()),
+                                completed_at: t,
+                            },
+                        );
                     }
                 }
             }
@@ -208,19 +249,37 @@ impl Pool {
             .filter(|a| a.lease.expires_at > now())
             .ok_or(Code::CONFLICT)
     }
-    fn plan(&mut self, id: &str) -> Result<Response, Code> {
+    fn plan(&mut self, id: &str, supports_allow_sorry: bool) -> Result<Response, Code> {
         self.reap();
+        let t = now();
         if self.workers.len() >= 1024 && !self.workers.contains_key(id) {
             return Err(Code::TOO_MANY_REQUESTS);
         }
+        let bridge_online =
+            self.last_bridge_claim_at > 0 && t.saturating_sub(self.last_bridge_claim_at) < 60;
+        let has_active = self.workers.get(id).is_some_and(|w| w.active.is_some());
+        let is_ready = self.workers.get(id).is_some_and(|w| w.ready);
+        let next_job = if has_active {
+            None
+        } else if !is_ready {
+            Some(Job::probe())
+        } else if supports_allow_sorry {
+            self.pending.pop_front()
+        } else {
+            // Legacy participant-v3.1 containers reject `allow_sorry` fields and
+            // cannot elaborate `sorry` placeholders or return Lean diagnostics.
+            // Never hand them a `sorry` draft, and give diagnostic-capable bridge
+            // workers a brief head start on non-sorry drafts while online.
+            let pos = self.pending.iter().position(|j| {
+                !(j.draft.allow_sorry && contains_sorry_word(&j.draft.source))
+                    && (!bridge_online || t.saturating_sub(j.created) >= 5)
+            });
+            pos.and_then(|idx| self.pending.remove(idx))
+        };
         let w = self.workers.entry(id.to_owned()).or_default();
-        w.last_seen = now();
+        w.last_seen = t;
         if w.active.is_none() {
-            let job = if !w.ready {
-                Job::probe()
-            } else if let Some(job) = self.pending.pop_front() {
-                job
-            } else {
+            let Some(job) = next_job else {
                 return Ok(Code::NO_CONTENT.into_response());
             };
             w.active = Some(job.assign(id));
@@ -233,12 +292,17 @@ impl Pool {
         // Only Lean source and frozen declarations cross this boundary.
         // Executables and local workspace paths are fixed inside the image.
         let name = hex::encode(Sha256::digest(j.request.request_id.as_bytes()));
-        Ok((
-            [("x-plan-file", name)],
-            Json(json!({"request":j.request,"source":j.draft.source,
-            "signatures":j.draft.signatures,"allowed_imports":["Mathlib"]})),
-        )
-            .into_response())
+        let mut body = json!({
+            "request": j.request,
+            "source": j.draft.source,
+            "signatures": j.draft.signatures,
+            "allowed_imports": ["Mathlib"],
+            "memory_mb": 8192,
+        });
+        if supports_allow_sorry {
+            body["allow_sorry"] = json!(j.draft.allow_sorry);
+        }
+        Ok(([("x-plan-file", name)], Json(body)).into_response())
     }
     fn complete(&mut self, id: &str, r: Receipt) -> Result<Code, Code> {
         let a = self.active(id)?;
@@ -248,41 +312,71 @@ impl Pool {
             r.outcome,
             r.failure_class,
             matches!(r.outcome, Outcome::Passed | Outcome::Failed),
-            None,
+            r.detail.clone(),
         );
         if !a.claimed || r.outcome == Outcome::NotRun || r.validate().is_err() || r != expected {
             return Err(Code::CONFLICT);
         }
         let worker = self.workers.get_mut(id).unwrap();
-        let job = worker.active.take().unwrap().job;
+        let mut job = worker.active.take().unwrap().job;
+        let is_legacy = id.starts_with("legacy-");
         if job.probe {
             worker.ready = r.outcome == Outcome::Passed;
             if !worker.ready {
                 return Err(Code::UNPROCESSABLE_ENTITY);
             }
         } else if r.outcome == Outcome::InfraFault && job.attempt < 3 {
-            worker.ready = false;
+            if !is_legacy {
+                worker.ready = false;
+            }
+            let fam = worker_family_key(id).to_owned();
+            if !job.failed_workers.contains(&fam) {
+                job.failed_workers.push(fam);
+            }
             self.pending.push_back(job);
         } else {
             // Never propagate a volunteer's "trusted" flag or sign its result.
-            self.results.insert(r.request_id, (r.outcome, now()));
+            self.results.insert(
+                r.request_id,
+                DraftResult {
+                    outcome: r.outcome,
+                    failure_class: r.failure_class,
+                    detail: r.detail,
+                    completed_at: now(),
+                },
+            );
+        }
+        if is_legacy {
+            self.workers.remove(id);
         }
         Ok(Code::NO_CONTENT)
     }
     fn bridge_claim(&mut self, id: &str) -> Result<Option<BridgeClaimedJob>, Code> {
         self.reap();
+        let t = now();
+        self.last_bridge_claim_at = t;
         if self.workers.len() >= 1024 && !self.workers.contains_key(id) {
             return Err(Code::TOO_MANY_REQUESTS);
         }
-        let w = self.workers.entry(id.to_owned()).or_default();
-        w.last_seen = now();
-        w.ready = true;
-        if w.active.is_some() {
+        if self.workers.get(id).is_some_and(|w| w.active.is_some()) {
             return Err(Code::CONFLICT);
         }
-        let Some(job) = self.pending.pop_front() else {
+        let fam = worker_family_key(id);
+        let pos = self
+            .pending
+            .iter()
+            .position(|j| !j.failed_workers.iter().any(|f| f == fam))
+            .or_else(|| {
+                // Allow retry on the same worker only after a short grace window
+                // so a broken worker cannot burn all 3 attempts instantaneously.
+                self.pending
+                    .iter()
+                    .position(|j| t.saturating_sub(j.created) >= 10)
+            });
+        let Some(idx) = pos else {
             return Ok(None);
         };
+        let job = self.pending.remove(idx).unwrap();
         let mut assignment = job.assign(id);
         assignment.claimed = true;
         let out = BridgeClaimedJob {
@@ -290,7 +384,11 @@ impl Pool {
             lease: assignment.lease.clone(),
             source: assignment.job.draft.source.clone(),
             signatures: assignment.job.draft.signatures.clone(),
+            allow_sorry: assignment.job.draft.allow_sorry,
         };
+        let w = self.workers.entry(id.to_owned()).or_default();
+        w.last_seen = t;
+        w.ready = true;
         w.active = Some(assignment);
         Ok(Some(out))
     }
@@ -342,7 +440,11 @@ async fn enroll(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code>
 }
 async fn plan(State(s): State<App>, h: HeaderMap) -> Result<Response, Code> {
     let id = s.worker(&h).await?;
-    s.pool.lock().unwrap().plan(&id)
+    let supports_allow_sorry = h
+        .get("x-pm-draft-capabilities")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|c| c.trim() == "allow-sorry"));
+    s.pool.lock().unwrap().plan(&id, supports_allow_sorry)
 }
 async fn claim(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
     let id = s.worker(&h).await?;
@@ -406,10 +508,14 @@ async fn status(
     s.operator(&h)?;
     let mut pool = s.pool.lock().unwrap();
     pool.reap();
-    if let Some((result, _)) = pool.results.get(&id) {
-        return Ok(Json(
-            json!({"request_id":id,"outcome":result,"trusted":false}),
-        ));
+    if let Some(res) = pool.results.get(&id) {
+        return Ok(Json(json!({
+            "request_id": id,
+            "outcome": res.outcome,
+            "failure_class": res.failure_class,
+            "detail": res.detail,
+            "trusted": false,
+        })));
     }
     if pool.pending.iter().any(|j| j.request.request_id == id)
         || pool
@@ -461,6 +567,7 @@ async fn bridge_claim(
         "source": claimed.source,
         "signatures": claimed.signatures,
         "allowed_imports": ["Mathlib"],
+        "allow_sorry": claimed.allow_sorry,
     }))
     .into_response())
 }
@@ -540,7 +647,7 @@ mod tests {
         job.probe = false;
         let id = job.request.request_id.clone();
         p.pending.push_back(job);
-        assert_eq!(p.plan("a").unwrap().status(), Code::OK);
+        assert_eq!(p.plan("a", false).unwrap().status(), Code::OK);
         let a = p.active("a").unwrap();
         assert!(a.job.probe);
         let r = receipt(a);
@@ -552,19 +659,19 @@ mod tests {
         assert!(p.complete("a", invalid).is_err());
         p.complete("a", r.clone()).unwrap();
         assert!(p.complete("a", r).is_err());
-        assert_eq!(p.plan("a").unwrap().status(), Code::OK);
+        assert_eq!(p.plan("a", false).unwrap().status(), Code::OK);
         let a = p.active("a").unwrap();
         assert_eq!(a.job.request.request_id, id);
         a.claimed = true;
         let r = receipt(a);
         p.complete("a", r).unwrap();
-        assert_eq!(p.results[&id].0, Outcome::Passed);
-        assert_eq!(p.plan("a").unwrap().status(), Code::NO_CONTENT);
+        assert_eq!(p.results[&id].outcome, Outcome::Passed);
+        assert_eq!(p.plan("a", false).unwrap().status(), Code::NO_CONTENT);
     }
     #[test]
     fn failed_probe_never_unlocks_work() {
         let mut p = Pool::default();
-        assert_eq!(p.plan("a").unwrap().status(), Code::OK);
+        assert_eq!(p.plan("a", false).unwrap().status(), Code::OK);
         let a = p.active("a").unwrap();
         a.claimed = true;
         let mut r = receipt(a);
@@ -577,18 +684,37 @@ mod tests {
     #[test]
     fn bridge_claim_complete_and_pool_summary_exclude_legacy_from_native_count() {
         let mut p = Pool::default();
-        let mut job = Job::probe();
-        job.probe = false;
+        let job = Job::new(
+            Draft {
+                source: "theorem t : True := by sorry\n".into(),
+                signatures: vec!["theorem t : True".into()],
+                allow_sorry: true,
+            },
+            false,
+        );
         let id = job.request.request_id.clone();
         p.pending.push_back(job);
-        // Native worker registered via plan
-        assert_eq!(p.plan("deadbeef12345678").unwrap().status(), Code::OK);
+        // Native worker registered via probe first
+        assert_eq!(
+            p.plan("deadbeef12345678", false).unwrap().status(),
+            Code::OK
+        );
+        let a = p.active("deadbeef12345678").unwrap();
+        a.claimed = true;
+        let pr = receipt(a);
+        p.complete("deadbeef12345678", pr).unwrap();
+        // Legacy native participant-v3.1 worker MUST NOT claim an allow_sorry draft containing sorry
+        assert_eq!(
+            p.plan("deadbeef12345678", false).unwrap().status(),
+            Code::NO_CONTENT
+        );
         let summary_before = p.pool_summary();
         assert_eq!(summary_before["online_workers"], 1);
         assert_eq!(summary_before["queued_jobs"], 1);
-        // Legacy bridge claims the pending draft directly
-        let claimed = p.bridge_claim("legacy-abc").unwrap().unwrap();
+        // Legacy bridge claims the pending allow_sorry draft directly and returns detail
+        let claimed = p.bridge_claim("legacy-abc-11111111").unwrap().unwrap();
         assert_eq!(claimed.request.request_id, id);
+        assert!(claimed.allow_sorry);
         assert!(!claimed.source.is_empty() && !claimed.signatures.is_empty());
         let summary_during = p.pool_summary();
         assert_eq!(summary_during["online_workers"], 1);
@@ -596,12 +722,17 @@ mod tests {
         let r = Receipt::from_request_and_lease(
             &claimed.request,
             &claimed.lease,
-            Outcome::Passed,
-            None,
+            Outcome::Failed,
+            Some(FailureClass::ProofRejected),
             true,
-            None,
+            Some("unknown identifier 'foo'".into()),
         );
-        assert_eq!(p.complete("legacy-abc", r), Ok(Code::NO_CONTENT));
-        assert_eq!(p.results[&id].0, Outcome::Passed);
+        assert_eq!(p.complete("legacy-abc-11111111", r), Ok(Code::NO_CONTENT));
+        assert_eq!(p.results[&id].outcome, Outcome::Failed);
+        assert_eq!(
+            p.results[&id].detail.as_deref(),
+            Some("unknown identifier 'foo'")
+        );
+        assert!(!p.workers.contains_key("legacy-abc-11111111"));
     }
 }
