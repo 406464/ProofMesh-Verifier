@@ -48,7 +48,7 @@ struct DraftResult {
 struct Worker {
     last_seen: u64,
     ready: bool,
-    legacy_no_memory_mb: bool,
+    send_memory_mb: bool,
     active: Option<Assignment>,
 }
 struct Assignment {
@@ -299,7 +299,7 @@ impl Pool {
             "signatures": j.draft.signatures,
             "allowed_imports": ["Mathlib"],
         });
-        if !w.legacy_no_memory_mb {
+        if w.send_memory_mb {
             body["memory_mb"] = json!(8192);
         }
         if supports_allow_sorry {
@@ -326,11 +326,15 @@ impl Pool {
         if job.probe {
             worker.ready = r.outcome == Outcome::Passed;
             if !worker.ready {
-                // Pre-615ade4 participant containers use `deny_unknown_fields` on
-                // `LeanPlan` without a `memory_mb` field and report `InfraFault`
-                // on the initial probe. Fall back to omitting `memory_mb` for them.
-                if r.outcome == Outcome::InfraFault && !worker.legacy_no_memory_mb {
-                    worker.legacy_no_memory_mb = true;
+                // Start without `memory_mb` so pre-615ade4 containers (whose
+                // `LeanPlan` uses `deny_unknown_fields` without `memory_mb`) pass
+                // probe immediately without crashing on `load_plan`. Newer
+                // `participant-v3.1.0+` containers parse cleanly, fail
+                // `validate_lean_plan` for Mathlib (< 8192 MiB), and report
+                // `InfraFault` immediately; flipping `send_memory_mb = true`
+                // makes their very next probe pass with 8192 MiB.
+                if r.outcome == Outcome::InfraFault && !worker.send_memory_mb {
+                    worker.send_memory_mb = true;
                 }
                 return Err(Code::UNPROCESSABLE_ENTITY);
             }
@@ -688,12 +692,13 @@ mod tests {
         r.failure_class = Some(pm_verifier_contract::protocol::FailureClass::ProofRejected);
         assert_eq!(p.complete("a", r), Err(Code::UNPROCESSABLE_ENTITY));
         assert!(!p.workers["a"].ready);
-        assert!(!p.workers["a"].legacy_no_memory_mb);
+        assert!(!p.workers["a"].send_memory_mb);
         assert!(p.results.is_empty());
 
-        // An InfraFault probe triggers legacy_no_memory_mb fallback for pre-615ade4 containers.
-        assert_eq!(p.plan("legacy-v30", false).unwrap().status(), Code::OK);
-        let a2 = p.active("legacy-v30").unwrap();
+        // A participant-v3.1.0+ worker reports InfraFault when `memory_mb` is omitted
+        // on a Mathlib plan, which unlocks `send_memory_mb = true` for its next probe.
+        assert_eq!(p.plan("v31-worker", false).unwrap().status(), Code::OK);
+        let a2 = p.active("v31-worker").unwrap();
         a2.claimed = true;
         let r2 = Receipt::from_request_and_lease(
             &a2.job.request,
@@ -704,11 +709,11 @@ mod tests {
             None,
         );
         assert_eq!(
-            p.complete("legacy-v30", r2),
+            p.complete("v31-worker", r2),
             Err(Code::UNPROCESSABLE_ENTITY)
         );
-        assert!(p.workers["legacy-v30"].legacy_no_memory_mb);
-        let resp = p.plan("legacy-v30", false).unwrap();
+        assert!(p.workers["v31-worker"].send_memory_mb);
+        let resp = p.plan("v31-worker", false).unwrap();
         assert_eq!(resp.status(), Code::OK);
     }
     #[test]
