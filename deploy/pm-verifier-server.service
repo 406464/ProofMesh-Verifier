@@ -1,0 +1,25 @@
+[Unit]
+Description=ProofMesh independent trusted verifier queue server
+After=network.target
+
+[Service]
+User=proofmesh
+Group=proofmesh
+EnvironmentFile=/etc/proofmesh/pm-verifier-server.env
+ExecStart=/opt/proofmesh-verifier/pm-verifier-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pm-verifier
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+TasksMax=64
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
