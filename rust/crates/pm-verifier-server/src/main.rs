@@ -193,6 +193,9 @@ fn load_config() -> Result<(App, SocketAddr, bool), StartupError> {
         environment,
         lease_ttl_secs,
         slots: Arc::new(Semaphore::new(MAX_BLOCKING_SLOTS)),
+        worker_last_seen: std::sync::atomic::AtomicU64::new(0),
+        jobs_completed: std::sync::atomic::AtomicU64::new(0),
+        jobs_failed: std::sync::atomic::AtomicU64::new(0),
     });
     Ok((cfg, addr, allow_non_loopback))
 }
@@ -355,6 +358,9 @@ mod tests {
             environment: "lean436".into(),
             lease_ttl_secs: 120,
             slots: Arc::new(Semaphore::new(8)),
+            worker_last_seen: std::sync::atomic::AtomicU64::new(0),
+            jobs_completed: std::sync::atomic::AtomicU64::new(0),
+            jobs_failed: std::sync::atomic::AtomicU64::new(0),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

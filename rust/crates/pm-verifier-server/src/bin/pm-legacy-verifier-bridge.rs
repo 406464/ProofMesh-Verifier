@@ -919,9 +919,22 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
                                 .get("worker_id")
                                 .and_then(Value::as_str)
                                 .unwrap_or("draft-worker");
+                            let member_id = item
+                                .get("member_id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("volunteer-draft");
                             let ready = item.get("ready").and_then(Value::as_bool).unwrap_or(true);
                             let busy = item.get("busy").and_then(Value::as_bool).unwrap_or(false);
                             let seen = item.get("last_seen").and_then(Value::as_u64).unwrap_or(now);
+                            let jobs_completed = item
+                                .get("jobs_completed")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let jobs_failed = item
+                                .get("jobs_failed")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
                             draft_workers += 1;
                             if ready {
                                 total_slots += 1;
@@ -931,15 +944,18 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
                             }
                             workers.push(json!({
                                 "worker_id": wid,
-                                "member_id": "volunteer-draft",
+                                "member_id": member_id,
                                 "status": if ready { "ONLINE" } else { "PROBING" },
                                 "ready": ready,
                                 "trusted": false,
                                 "participant_shared_drafts": true,
                                 "active_jobs": if ready && busy { 1 } else { 0 },
                                 "max_concurrency": 1,
+                                "jobs_completed": jobs_completed,
+                                "jobs_failed": jobs_failed,
                                 "worker_version": "participant-v3.1",
                                 "health_status": if ready { "HEALTHY" } else { "STARTING" },
+                                "probe_pending": !ready,
                                 "last_heartbeat_at": seen as f64,
                             }));
                         }

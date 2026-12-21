@@ -22,7 +22,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -30,6 +33,7 @@ use tokio::sync::Semaphore;
 
 pub const MAX_BODY_BYTES: usize = 65_536;
 pub const SIGNATURE_KID_HEADER: &str = "x-pm-signature-kid";
+pub const WORKER_ONLINE_WINDOW_SECS: u64 = 120;
 
 pub struct Config {
     pub queue: QueueStore,
@@ -42,6 +46,9 @@ pub struct Config {
     pub environment: String,
     pub lease_ttl_secs: u64,
     pub slots: Arc<Semaphore>,
+    pub worker_last_seen: AtomicU64,
+    pub jobs_completed: AtomicU64,
+    pub jobs_failed: AtomicU64,
 }
 
 pub type App = Arc<Config>;
@@ -115,9 +122,9 @@ async fn healthz() -> Json<Value> {
 }
 
 async fn auth(State(cfg): State<App>, req: Request, next: Next) -> Response {
-    let expected = match req.uri().path() {
-        "/v1/enqueue" | "/v1/enqueue-lean" | "/v1/status" => cfg.host,
-        "/v1/claim" | "/v1/renew" | "/v1/complete" | "/v1/payload" => cfg.worker,
+    let (expected, is_worker) = match req.uri().path() {
+        "/v1/enqueue" | "/v1/enqueue-lean" | "/v1/status" | "/v1/stats" => (cfg.host, false),
+        "/v1/claim" | "/v1/renew" | "/v1/complete" | "/v1/payload" => (cfg.worker, true),
         _ => return Code::NOT_FOUND.into_response(),
     };
     let mut headers = req.headers().get_all(header::AUTHORIZATION).iter();
@@ -129,6 +136,9 @@ async fn auth(State(cfg): State<App>, req: Request, next: Next) -> Response {
     };
     if headers.next().is_some() || !bool::from(Sha256::digest(token).as_slice().ct_eq(&expected)) {
         return Code::UNAUTHORIZED.into_response();
+    }
+    if is_worker {
+        cfg.worker_last_seen.store(now(), Ordering::Relaxed);
     }
     next.run(req).await
 }
@@ -349,6 +359,11 @@ async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json
                     let signed = c.signer.sign(receipt)?;
                     c.signer.store_overwrite(&receipt.request_id, &signed)?;
                     c.payloads.remove(&receipt.request_id);
+                    if receipt.outcome == pm_verifier_contract::protocol::Outcome::Passed {
+                        c.jobs_completed.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        c.jobs_failed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 CompleteResult::Replayed { receipt } => {
                     if c.signer.load(&receipt.request_id, receipt)?.is_none() {
@@ -357,7 +372,9 @@ async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json
                     }
                     c.payloads.remove(&receipt.request_id);
                 }
-                CompleteResult::Requeued { .. } => {}
+                CompleteResult::Requeued { .. } => {
+                    c.jobs_failed.fetch_add(1, Ordering::Relaxed);
+                }
             }
             serde_json::to_value(&result)
                 .map_err(|e| QueueError::Io(format!("serialize complete result: {e}")))
@@ -367,10 +384,70 @@ async fn complete(State(cfg): State<App>, Json(r): Json<Receipt>) -> Result<Json
     .map(Json)
 }
 
+async fn stats(State(cfg): State<App>) -> Result<Json<Value>, ApiError> {
+    run_blocking(cfg, move |c| {
+        let t = now();
+        let (queued, leased, active_for_worker) = c.queue.read(|q| {
+            let mut queued: u64 = 0;
+            let mut leased: u64 = 0;
+            let mut active: u64 = 0;
+            for job in q.jobs.values() {
+                match job.state {
+                    JobState::Queued => queued += 1,
+                    JobState::Leased => match &job.active_lease {
+                        Some(l) if l.expires_at > t => {
+                            leased += 1;
+                            if l.worker_id == c.worker_id {
+                                active += 1;
+                            }
+                        }
+                        _ => queued += 1,
+                    },
+                    JobState::Completed | JobState::Exhausted => {}
+                }
+            }
+            Ok((queued, leased, active))
+        })?;
+        let last_seen = c.worker_last_seen.load(Ordering::Relaxed);
+        let online = last_seen > 0 && t.saturating_sub(last_seen) < WORKER_ONLINE_WINDOW_SECS;
+        let online_workers = u64::from(online);
+        let busy_slots = if online { active_for_worker } else { 0 };
+        let jobs_completed = c.jobs_completed.load(Ordering::Relaxed);
+        let jobs_failed = c.jobs_failed.load(Ordering::Relaxed);
+        let mut workers = Vec::new();
+        if last_seen > 0 {
+            workers.push(json!({
+                "worker_id": c.worker_id,
+                "status": if online { "ONLINE" } else { "OFFLINE" },
+                "trusted": true,
+                "capability": c.cap,
+                "environment_id": c.environment,
+                "active_jobs": active_for_worker,
+                "max_concurrency": 1,
+                "jobs_completed": jobs_completed,
+                "jobs_failed": jobs_failed,
+                "last_seen": last_seen,
+            }));
+        }
+        Ok(json!({
+            "online_workers": online_workers,
+            "total_workers": workers.len() as u64,
+            "busy_slots": busy_slots,
+            "total_slots": online_workers,
+            "queued_jobs": queued,
+            "leased_jobs": leased,
+            "workers": workers,
+        }))
+    })
+    .await
+    .map(Json)
+}
+
 pub fn build_router(cfg: App) -> Router {
     let small_v1 = Router::new()
         .route("/v1/enqueue", post(enqueue))
         .route("/v1/status", post(status))
+        .route("/v1/stats", get(stats))
         .route("/v1/claim", post(claim))
         .route("/v1/complete", post(complete))
         .route("/v1/renew", post(renew))
@@ -418,6 +495,9 @@ mod tests {
             environment: "lean436".into(),
             lease_ttl_secs: 120,
             slots: Arc::new(Semaphore::new(8)),
+            worker_last_seen: AtomicU64::new(0),
+            jobs_completed: AtomicU64::new(0),
+            jobs_failed: AtomicU64::new(0),
         })
     }
 
@@ -972,5 +1052,42 @@ mod tests {
         )
         .await;
         assert_eq!(code, Code::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn stats_reports_worker_liveness_and_requires_host_token() {
+        let td = tempfile::tempdir().unwrap();
+        let router = build_router(test_app(td.path(), KEY_V1, None));
+
+        let (code, _, _) = send_json(&router, Method::GET, "/v1/stats", None, None).await;
+        assert_eq!(code, Code::UNAUTHORIZED);
+        let (code, _, _) =
+            send_json(&router, Method::GET, "/v1/stats", Some(WORKER_TOKEN), None).await;
+        assert_eq!(code, Code::UNAUTHORIZED);
+
+        let (code, _, before) =
+            send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(before["online_workers"], 0);
+        assert_eq!(before["workers"].as_array().unwrap().len(), 0);
+
+        let (code, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/claim",
+            Some(WORKER_TOKEN),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(code, Code::OK);
+
+        let (code, _, after) =
+            send_json(&router, Method::GET, "/v1/stats", Some(HOST_TOKEN), None).await;
+        assert_eq!(code, Code::OK);
+        assert_eq!(after["online_workers"], 1);
+        assert_eq!(after["total_workers"], 1);
+        assert_eq!(after["workers"][0]["worker_id"], "worker-1");
+        assert_eq!(after["workers"][0]["status"], "ONLINE");
+        assert_eq!(after["workers"][0]["trusted"], true);
     }
 }

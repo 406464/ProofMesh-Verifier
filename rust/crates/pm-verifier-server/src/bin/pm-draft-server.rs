@@ -46,10 +46,13 @@ struct DraftResult {
 }
 #[derive(Default)]
 struct Worker {
+    member_id: Option<String>,
     last_seen: u64,
     ready: bool,
     send_memory_mb: bool,
     active: Option<Assignment>,
+    jobs_completed: u64,
+    jobs_failed: u64,
 }
 struct Assignment {
     job: Job,
@@ -172,7 +175,7 @@ fn bearer(headers: &HeaderMap) -> Result<&str, Code> {
 impl Server {
     // The PAT never leaves the origin. Check the actual role and revocation
     // against the loopback Host before every worker operation.
-    async fn worker(&self, h: &HeaderMap) -> Result<String, Code> {
+    async fn worker(&self, h: &HeaderMap) -> Result<(String, Option<String>), Code> {
         let pat = bearer(h)?;
         if !pat.starts_with("pmt_") {
             return Err(Code::UNAUTHORIZED);
@@ -198,7 +201,12 @@ impl Server {
         if health["ok"] != true || health["role"] != "draft_verifier" {
             return Err(Code::FORBIDDEN);
         }
-        Ok(hex::encode(Sha256::digest(pat.as_bytes())))
+        let member_id = health["member_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .map(ToOwned::to_owned);
+        Ok((hex::encode(Sha256::digest(pat.as_bytes())), member_id))
     }
     fn operator(&self, h: &HeaderMap) -> Result<(), Code> {
         if !bool::from(self.submit.as_bytes().ct_eq(bearer(h)?.as_bytes())) {
@@ -250,7 +258,12 @@ impl Pool {
             .filter(|a| a.lease.expires_at > now())
             .ok_or(Code::CONFLICT)
     }
-    fn plan(&mut self, id: &str, supports_allow_sorry: bool) -> Result<Response, Code> {
+    fn plan(
+        &mut self,
+        id: &str,
+        member_id: Option<String>,
+        supports_allow_sorry: bool,
+    ) -> Result<Response, Code> {
         self.reap();
         let t = now();
         if self.workers.len() >= 1024 && !self.workers.contains_key(id) {
@@ -278,6 +291,9 @@ impl Pool {
             pos.and_then(|idx| self.pending.remove(idx))
         };
         let w = self.workers.entry(id.to_owned()).or_default();
+        if let Some(member) = member_id {
+            w.member_id = Some(member);
+        }
         w.last_seen = t;
         if w.active.is_none() {
             let Some(job) = next_job else {
@@ -321,6 +337,7 @@ impl Pool {
             return Err(Code::CONFLICT);
         }
         let worker = self.workers.get_mut(id).unwrap();
+        worker.last_seen = now();
         let mut job = worker.active.take().unwrap().job;
         let is_legacy = id.starts_with("legacy-");
         if job.probe {
@@ -342,12 +359,18 @@ impl Pool {
             if !is_legacy {
                 worker.ready = false;
             }
+            worker.jobs_failed = worker.jobs_failed.saturating_add(1);
             let fam = worker_family_key(id).to_owned();
             if !job.failed_workers.contains(&fam) {
                 job.failed_workers.push(fam);
             }
             self.pending.push_back(job);
         } else {
+            if r.outcome == Outcome::Passed {
+                worker.jobs_completed = worker.jobs_completed.saturating_add(1);
+            } else {
+                worker.jobs_failed = worker.jobs_failed.saturating_add(1);
+            }
             // Never propagate a volunteer's "trusted" flag or sign its result.
             self.results.insert(
                 r.request_id,
@@ -426,25 +449,40 @@ impl Pool {
                 busy_workers += 1;
             }
             let short_id: String = id.chars().take(12).collect();
+            let status = if w.ready { "ONLINE" } else { "PROBING" };
             workers.push(json!({
                 "worker_id": format!("draft-{short_id}"),
+                "member_id": w.member_id,
+                "status": status,
                 "ready": w.ready,
                 "busy": busy,
+                "trusted": false,
+                "active_jobs": u64::from(busy),
+                "max_concurrency": 1,
+                "jobs_completed": w.jobs_completed,
+                "jobs_failed": w.jobs_failed,
                 "last_seen": w.last_seen,
             }));
         }
+        workers.sort_by(|a, b| a["worker_id"].as_str().cmp(&b["worker_id"].as_str()));
         json!({
             "online_workers": workers.len(),
+            "total_workers": workers.len(),
             "ready_workers": ready_workers,
             "busy_workers": busy_workers,
+            "busy_slots": busy_workers,
+            "total_slots": ready_workers,
             "queued_jobs": self.pending.len(),
             "workers": workers,
         })
     }
 }
 async fn enroll(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    let id = s.worker(&h).await?;
-    let pool = s.pool.lock().unwrap();
+    let (id, member_id) = s.worker(&h).await?;
+    let mut pool = s.pool.lock().unwrap();
+    if let (Some(member), Some(w)) = (member_id, pool.workers.get_mut(&id)) {
+        w.member_id = Some(member);
+    }
     let ready = pool
         .workers
         .get(&id)
@@ -452,46 +490,61 @@ async fn enroll(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code>
     Ok(Json(json!({"worker_id":id,"ready":ready})))
 }
 async fn plan(State(s): State<App>, h: HeaderMap) -> Result<Response, Code> {
-    let id = s.worker(&h).await?;
+    let (id, member_id) = s.worker(&h).await?;
     let supports_allow_sorry = h
         .get("x-pm-draft-capabilities")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(',').any(|c| c.trim() == "allow-sorry"));
-    s.pool.lock().unwrap().plan(&id, supports_allow_sorry)
+    s.pool
+        .lock()
+        .unwrap()
+        .plan(&id, member_id, supports_allow_sorry)
 }
 async fn claim(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
-    let id = s.worker(&h).await?;
+    let (id, _) = s.worker(&h).await?;
     let mut pool = s.pool.lock().unwrap();
-    let a = pool.active(&id)?;
-    if a.claimed {
-        return Err(Code::CONFLICT);
+    let reply = {
+        let a = pool.active(&id)?;
+        if a.claimed {
+            return Err(Code::CONFLICT);
+        }
+        a.claimed = true;
+        json!({"request":a.job.request,"lease":a.lease})
+    };
+    if let Some(w) = pool.workers.get_mut(&id) {
+        w.last_seen = now();
     }
-    a.claimed = true;
-    Ok(Json(json!({"request":a.job.request,"lease":a.lease})))
+    Ok(Json(reply))
 }
 async fn renew(
     State(s): State<App>,
     h: HeaderMap,
     Json(input): Json<Value>,
 ) -> Result<Json<ExecutionLease>, Code> {
-    let id = s.worker(&h).await?;
+    let (id, _) = s.worker(&h).await?;
     let mut pool = s.pool.lock().unwrap();
-    let a = pool.active(&id)?;
-    if !a.claimed
-        || input["request_id"] != a.lease.request_id
-        || input["lease_id"] != a.lease.lease_id
-    {
-        return Err(Code::CONFLICT);
+    let lease = {
+        let a = pool.active(&id)?;
+        if !a.claimed
+            || input["request_id"] != a.lease.request_id
+            || input["lease_id"] != a.lease.lease_id
+        {
+            return Err(Code::CONFLICT);
+        }
+        a.lease.expires_at = now() + 120;
+        a.lease.clone()
+    };
+    if let Some(w) = pool.workers.get_mut(&id) {
+        w.last_seen = now();
     }
-    a.lease.expires_at = now() + 120;
-    Ok(Json(a.lease.clone()))
+    Ok(Json(lease))
 }
 async fn complete(
     State(s): State<App>,
     h: HeaderMap,
     Json(r): Json<Receipt>,
 ) -> Result<Code, Code> {
-    let id = s.worker(&h).await?;
+    let (id, _) = s.worker(&h).await?;
     s.pool.lock().unwrap().complete(&id, r)
 }
 async fn submit_job(
@@ -628,7 +681,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         submit,
         pool: Mutex::default(),
     };
-    let router = Router::new()
+    let router = build_router(Arc::new(server));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:8792").await?;
+    axum::serve(socket, router).await?;
+    Ok(())
+}
+
+fn build_router(server: App) -> Router {
+    Router::new()
         .route("/v1/draft/enroll", post(enroll))
         .route("/v1/draft/plan", post(plan))
         .route("/v1/claim", post(claim))
@@ -637,19 +697,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/internal/drafts", post(submit_job))
         .route("/internal/drafts/{id}", get(status))
         .route("/internal/pool/summary", get(pool_summary))
+        .route("/internal/stats", get(pool_summary))
         .route("/internal/bridge/claim", post(bridge_claim))
         .route("/internal/bridge/renew", post(bridge_renew))
         .route("/internal/bridge/complete", post(bridge_complete))
         .layer(DefaultBodyLimit::max(128 * 1024))
-        .with_state(Arc::new(server));
-    let socket = tokio::net::TcpListener::bind("127.0.0.1:8792").await?;
-    axum::serve(socket, router).await?;
-    Ok(())
+        .with_state(server)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::Request as HttpRequest};
+    use tower::ServiceExt;
+
     fn receipt(a: &Assignment) -> Receipt {
         Receipt::from_request_and_lease(&a.job.request, &a.lease, Outcome::Passed, None, true, None)
     }
@@ -660,7 +721,10 @@ mod tests {
         job.probe = false;
         let id = job.request.request_id.clone();
         p.pending.push_back(job);
-        assert_eq!(p.plan("a", false).unwrap().status(), Code::OK);
+        assert_eq!(
+            p.plan("a", Some("alice".into()), false).unwrap().status(),
+            Code::OK
+        );
         let a = p.active("a").unwrap();
         assert!(a.job.probe);
         let r = receipt(a);
@@ -672,19 +736,23 @@ mod tests {
         assert!(p.complete("a", invalid).is_err());
         p.complete("a", r.clone()).unwrap();
         assert!(p.complete("a", r).is_err());
-        assert_eq!(p.plan("a", false).unwrap().status(), Code::OK);
+        assert_eq!(p.plan("a", None, false).unwrap().status(), Code::OK);
         let a = p.active("a").unwrap();
         assert_eq!(a.job.request.request_id, id);
         a.claimed = true;
         let r = receipt(a);
         p.complete("a", r).unwrap();
         assert_eq!(p.results[&id].outcome, Outcome::Passed);
-        assert_eq!(p.plan("a", false).unwrap().status(), Code::NO_CONTENT);
+        let summary = p.pool_summary();
+        assert_eq!(summary["workers"][0]["member_id"], "alice");
+        assert_eq!(summary["workers"][0]["jobs_completed"], 1);
+        assert_eq!(summary["workers"][0]["status"], "ONLINE");
+        assert_eq!(p.plan("a", None, false).unwrap().status(), Code::NO_CONTENT);
     }
     #[test]
     fn failed_probe_never_unlocks_work() {
         let mut p = Pool::default();
-        assert_eq!(p.plan("a", false).unwrap().status(), Code::OK);
+        assert_eq!(p.plan("a", None, false).unwrap().status(), Code::OK);
         let a = p.active("a").unwrap();
         a.claimed = true;
         let mut r = receipt(a);
@@ -697,7 +765,10 @@ mod tests {
 
         // A participant-v3.1.0+ worker reports InfraFault when `memory_mb` is omitted
         // on a Mathlib plan, which unlocks `send_memory_mb = true` for its next probe.
-        assert_eq!(p.plan("v31-worker", false).unwrap().status(), Code::OK);
+        assert_eq!(
+            p.plan("v31-worker", None, false).unwrap().status(),
+            Code::OK
+        );
         let a2 = p.active("v31-worker").unwrap();
         a2.claimed = true;
         let r2 = Receipt::from_request_and_lease(
@@ -713,7 +784,7 @@ mod tests {
             Err(Code::UNPROCESSABLE_ENTITY)
         );
         assert!(p.workers["v31-worker"].send_memory_mb);
-        let resp = p.plan("v31-worker", false).unwrap();
+        let resp = p.plan("v31-worker", None, false).unwrap();
         assert_eq!(resp.status(), Code::OK);
     }
     #[test]
@@ -731,7 +802,9 @@ mod tests {
         p.pending.push_back(job);
         // Native worker registered via probe first
         assert_eq!(
-            p.plan("deadbeef12345678", false).unwrap().status(),
+            p.plan("deadbeef12345678", Some("volunteer".into()), false)
+                .unwrap()
+                .status(),
             Code::OK
         );
         let a = p.active("deadbeef12345678").unwrap();
@@ -740,12 +813,13 @@ mod tests {
         p.complete("deadbeef12345678", pr).unwrap();
         // Legacy native participant-v3.1 worker MUST NOT claim an allow_sorry draft containing sorry
         assert_eq!(
-            p.plan("deadbeef12345678", false).unwrap().status(),
+            p.plan("deadbeef12345678", None, false).unwrap().status(),
             Code::NO_CONTENT
         );
         let summary_before = p.pool_summary();
         assert_eq!(summary_before["online_workers"], 1);
         assert_eq!(summary_before["queued_jobs"], 1);
+        assert_eq!(summary_before["workers"][0]["member_id"], "volunteer");
         // Legacy bridge claims the pending allow_sorry draft directly and returns detail
         let claimed = p.bridge_claim("legacy-abc-11111111").unwrap().unwrap();
         assert_eq!(claimed.request.request_id, id);
@@ -769,5 +843,48 @@ mod tests {
             Some("unknown identifier 'foo'")
         );
         assert!(!p.workers.contains_key("legacy-abc-11111111"));
+    }
+
+    #[tokio::test]
+    async fn pool_summary_and_stats_require_operator_token() {
+        let app = Arc::new(Server {
+            http: reqwest::Client::new(),
+            host_port: 1,
+            submit: "operator-secret-token-0123456789abcdef".into(),
+            pool: Mutex::default(),
+        });
+        let router = build_router(app);
+        for path in ["/internal/pool/summary", "/internal/stats"] {
+            let unauth = router
+                .clone()
+                .oneshot(HttpRequest::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), Code::UNAUTHORIZED);
+            let wrong = router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .header("authorization", "Bearer wrong-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wrong.status(), Code::FORBIDDEN);
+            let ok = router
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .uri(path)
+                        .header("authorization", "Bearer operator-secret-token-0123456789abcdef")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), Code::OK);
+        }
     }
 }
