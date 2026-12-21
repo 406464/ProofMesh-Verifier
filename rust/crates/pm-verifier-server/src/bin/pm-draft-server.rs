@@ -173,6 +173,12 @@ impl Server {
         Ok(())
     }
 }
+struct BridgeClaimedJob {
+    request: Request,
+    lease: ExecutionLease,
+    source: String,
+    signatures: Vec<String>,
+}
 impl Pool {
     fn reap(&mut self) {
         let t = now();
@@ -262,6 +268,67 @@ impl Pool {
             self.results.insert(r.request_id, (r.outcome, now()));
         }
         Ok(Code::NO_CONTENT)
+    }
+    fn bridge_claim(&mut self, id: &str) -> Result<Option<BridgeClaimedJob>, Code> {
+        self.reap();
+        if self.workers.len() >= 1024 && !self.workers.contains_key(id) {
+            return Err(Code::TOO_MANY_REQUESTS);
+        }
+        let w = self.workers.entry(id.to_owned()).or_default();
+        w.last_seen = now();
+        w.ready = true;
+        if w.active.is_some() {
+            return Err(Code::CONFLICT);
+        }
+        let Some(job) = self.pending.pop_front() else {
+            return Ok(None);
+        };
+        let mut assignment = job.assign(id);
+        assignment.claimed = true;
+        let out = BridgeClaimedJob {
+            request: assignment.job.request.clone(),
+            lease: assignment.lease.clone(),
+            source: assignment.job.draft.source.clone(),
+            signatures: assignment.job.draft.signatures.clone(),
+        };
+        w.active = Some(assignment);
+        Ok(Some(out))
+    }
+    fn pool_summary(&mut self) -> Value {
+        self.reap();
+        let cutoff = now().saturating_sub(120);
+        let mut workers = Vec::new();
+        let mut ready_workers = 0usize;
+        let mut busy_workers = 0usize;
+        for (id, w) in &self.workers {
+            if id.starts_with("legacy-") {
+                continue;
+            }
+            if w.active.is_none() && w.last_seen < cutoff {
+                continue;
+            }
+            let busy = w.active.is_some();
+            if w.ready {
+                ready_workers += 1;
+            }
+            if busy {
+                busy_workers += 1;
+            }
+            let short_id: String = id.chars().take(12).collect();
+            workers.push(json!({
+                "worker_id": format!("draft-{short_id}"),
+                "ready": w.ready,
+                "busy": busy,
+                "last_seen": w.last_seen,
+            }));
+        }
+        json!({
+            "online_workers": workers.len(),
+            "ready_workers": ready_workers,
+            "busy_workers": busy_workers,
+            "queued_jobs": self.pending.len(),
+            "workers": workers,
+        })
     }
 }
 async fn enroll(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
@@ -354,6 +421,74 @@ async fn status(
     }
     Err(Code::NOT_FOUND)
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeClaimInput {
+    worker_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeRenewInput {
+    worker_id: String,
+    request_id: String,
+    lease_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BridgeCompleteInput {
+    worker_id: String,
+    receipt: Receipt,
+}
+async fn pool_summary(State(s): State<App>, h: HeaderMap) -> Result<Json<Value>, Code> {
+    s.operator(&h)?;
+    Ok(Json(s.pool.lock().unwrap().pool_summary()))
+}
+async fn bridge_claim(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(input): Json<BridgeClaimInput>,
+) -> Result<Response, Code> {
+    s.operator(&h)?;
+    if input.worker_id.is_empty() || input.worker_id.len() > 128 {
+        return Err(Code::BAD_REQUEST);
+    }
+    let Some(claimed) = s.pool.lock().unwrap().bridge_claim(&input.worker_id)? else {
+        return Ok(Code::NO_CONTENT.into_response());
+    };
+    Ok(Json(json!({
+        "request": claimed.request,
+        "lease": claimed.lease,
+        "source": claimed.source,
+        "signatures": claimed.signatures,
+        "allowed_imports": ["Mathlib"],
+    }))
+    .into_response())
+}
+async fn bridge_renew(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(input): Json<BridgeRenewInput>,
+) -> Result<Json<ExecutionLease>, Code> {
+    s.operator(&h)?;
+    let mut pool = s.pool.lock().unwrap();
+    let a = pool.active(&input.worker_id)?;
+    if !a.claimed || input.request_id != a.lease.request_id || input.lease_id != a.lease.lease_id {
+        return Err(Code::CONFLICT);
+    }
+    a.lease.expires_at = now() + 120;
+    Ok(Json(a.lease.clone()))
+}
+async fn bridge_complete(
+    State(s): State<App>,
+    h: HeaderMap,
+    Json(input): Json<BridgeCompleteInput>,
+) -> Result<Code, Code> {
+    s.operator(&h)?;
+    s.pool
+        .lock()
+        .unwrap()
+        .complete(&input.worker_id, input.receipt)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -381,6 +516,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/complete", post(complete))
         .route("/internal/drafts", post(submit_job))
         .route("/internal/drafts/{id}", get(status))
+        .route("/internal/pool/summary", get(pool_summary))
+        .route("/internal/bridge/claim", post(bridge_claim))
+        .route("/internal/bridge/renew", post(bridge_renew))
+        .route("/internal/bridge/complete", post(bridge_complete))
         .layer(DefaultBodyLimit::max(128 * 1024))
         .with_state(Arc::new(server));
     let socket = tokio::net::TcpListener::bind("127.0.0.1:8792").await?;
@@ -434,5 +573,35 @@ mod tests {
         assert_eq!(p.complete("a", r), Err(Code::UNPROCESSABLE_ENTITY));
         assert!(!p.workers["a"].ready);
         assert!(p.results.is_empty());
+    }
+    #[test]
+    fn bridge_claim_complete_and_pool_summary_exclude_legacy_from_native_count() {
+        let mut p = Pool::default();
+        let mut job = Job::probe();
+        job.probe = false;
+        let id = job.request.request_id.clone();
+        p.pending.push_back(job);
+        // Native worker registered via plan
+        assert_eq!(p.plan("deadbeef12345678").unwrap().status(), Code::OK);
+        let summary_before = p.pool_summary();
+        assert_eq!(summary_before["online_workers"], 1);
+        assert_eq!(summary_before["queued_jobs"], 1);
+        // Legacy bridge claims the pending draft directly
+        let claimed = p.bridge_claim("legacy-abc").unwrap().unwrap();
+        assert_eq!(claimed.request.request_id, id);
+        assert!(!claimed.source.is_empty() && !claimed.signatures.is_empty());
+        let summary_during = p.pool_summary();
+        assert_eq!(summary_during["online_workers"], 1);
+        assert_eq!(summary_during["queued_jobs"], 0);
+        let r = Receipt::from_request_and_lease(
+            &claimed.request,
+            &claimed.lease,
+            Outcome::Passed,
+            None,
+            true,
+            None,
+        );
+        assert_eq!(p.complete("legacy-abc", r), Ok(Code::NO_CONTENT));
+        assert_eq!(p.results[&id].0, Outcome::Passed);
     }
 }
