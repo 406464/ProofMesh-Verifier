@@ -1182,7 +1182,7 @@ mod tests {
         let hb_body = json!({
             "worker_id": "legacy-w1",
             "backend": "lean",
-            "worker_version": "3.3.0",
+            "worker_version": "4.0.0",
             "max_concurrency": 2,
             "active_jobs": 0,
             "capabilities": {
