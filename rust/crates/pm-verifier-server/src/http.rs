@@ -17,11 +17,12 @@ use crate::{
     signing::ReceiptSigner,
 };
 use axum::{
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Request as HttpRequest, State},
     http::{
         header::{HeaderName, HeaderValue},
         HeaderMap, StatusCode as Code,
     },
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -1371,6 +1372,24 @@ async fn stats(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
     .map(Json)
 }
 
+/// Middleware enforcing Host Bearer auth BEFORE JSON body extraction so
+/// unauthenticated callers receive 401 instead of a 422 schema-validation oracle.
+async fn require_host_auth(State(cfg): State<App>, req: HttpRequest, next: Next) -> Response {
+    if let Err(err) = verify_host(&cfg, req.headers()) {
+        return err.into_response();
+    }
+    next.run(req).await
+}
+
+/// Middleware enforcing Worker Bearer auth BEFORE JSON body extraction so
+/// wrong-role tokens (e.g. submit token hitting `/v1/complete`) receive 401.
+async fn require_worker_auth(State(cfg): State<App>, req: HttpRequest, next: Next) -> Response {
+    if let Err(status) = cfg.auth.authenticate_worker(req.headers(), false).await {
+        return ApiError::new(status, "unauthorized").into_response();
+    }
+    next.run(req).await
+}
+
 /// Internal loopback-only router (Host submit, status, stats, unquarantine).
 /// Physically contains ZERO worker claim/complete endpoints.
 pub fn build_internal_router(cfg: App) -> Router {
@@ -1383,10 +1402,15 @@ pub fn build_internal_router(cfg: App) -> Router {
     let lean_v1 = Router::new()
         .route("/v1/enqueue-lean", post(enqueue_lean))
         .layer(DefaultBodyLimit::max(MAX_LEAN_PAYLOAD_BYTES));
+    let authed_v1 = small_v1
+        .merge(lean_v1)
+        .route_layer(middleware::from_fn_with_state(
+            cfg.clone(),
+            require_host_auth,
+        ));
     Router::new()
         .route("/healthz", get(healthz))
-        .merge(small_v1)
-        .merge(lean_v1)
+        .merge(authed_v1)
         .with_state(cfg)
 }
 
@@ -1405,6 +1429,10 @@ pub fn build_worker_router(cfg: App) -> Router {
     }
     router
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route_layer(middleware::from_fn_with_state(
+            cfg.clone(),
+            require_worker_auth,
+        ))
         .with_state(cfg)
 }
 

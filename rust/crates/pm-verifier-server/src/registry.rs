@@ -113,13 +113,15 @@ impl WorkerState {
     pub fn record_fault(&mut self, now: u64) {
         self.environment_faults = self.environment_faults.saturating_add(1);
         self.jobs_failed = self.jobs_failed.saturating_add(1);
-        self.fault_streak = self.fault_streak.saturating_add(1);
-        let penalty = if self.fault_streak >= 2 {
-            STREAK_FAULT_COOLDOWN_SECS
-        } else {
-            FIRST_FAULT_COOLDOWN_SECS
-        };
-        self.cooldown_until = now.saturating_add(penalty);
+        if !self.is_static {
+            self.fault_streak = self.fault_streak.saturating_add(1);
+            let penalty = if self.fault_streak >= 2 {
+                STREAK_FAULT_COOLDOWN_SECS
+            } else {
+                FIRST_FAULT_COOLDOWN_SECS
+            };
+            self.cooldown_until = now.saturating_add(penalty);
+        }
     }
 
     pub fn record_check_outcome(&mut self, outcome: Outcome, now: u64) {

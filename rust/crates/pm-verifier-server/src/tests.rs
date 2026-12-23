@@ -1217,3 +1217,66 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
         submitter_member_id: None,
     };
 }
+
+#[tokio::test]
+async fn auth_runs_before_body_extraction_and_static_worker_skips_cooldown() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
+    let router = build_router(cfg);
+
+    // Wrong-role tokens with incomplete/malformed JSON must get 401, never 422.
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(HOST_TOKEN),
+        Some(json!({"outcome": "passed", "trusted": true})),
+    )
+    .await;
+    assert_eq!(code, Code::UNAUTHORIZED);
+
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(WORKER_TOKEN),
+        Some(json!({"incomplete": true})),
+    )
+    .await;
+    assert_eq!(code, Code::UNAUTHORIZED);
+
+    // Static operator worker reporting infra_fault must NOT enter cooldown and
+    // must be able to immediately re-claim attempt 2 (required by dedicated lanes).
+    let job = sample_job("static-retry-1", 'c');
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/enqueue",
+        Some(HOST_TOKEN),
+        Some(serde_json::to_value(&job).unwrap()),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, first) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(first["lease"]["attempt"], 1);
+    let (code, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(make_receipt(&first, "infra_fault", Some("environment"))),
+    )
+    .await;
+    assert_eq!(code, Code::OK);
+
+    let (code, _, second) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+    assert_eq!(code, Code::OK);
+    assert_eq!(
+        second["lease"]["attempt"], 2,
+        "static worker must immediately claim retry without volunteer cooldown"
+    );
+}
