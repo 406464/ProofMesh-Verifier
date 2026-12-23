@@ -1,4 +1,4 @@
-//! Compatibility bridge translating retired legacy `/api/verifiers/*` worker
+//! Bridge translating native participant and legacy `/api/verifiers/*` worker
 //! traffic onto the independent `ProofMesh-Verifier` services:
 //! - Trusted callers (`trusted_verifier` / `admin`) bridge to `pm-verifier-server`
 //!   (`:8791`) so signed `pm-verifier-v1` receipts are issued cleanly.
@@ -6,6 +6,9 @@
 //!   `pm-draft-server` (`:8792`) and can NEVER reach the trusted queue.
 //! - Exposes loopback `GET /internal/pool/summary` combining legacy workers and
 //!   native `pm-draft-server` workers for `pm-host`'s live dashboard.
+#[path = "bridge/participant.rs"]
+mod participant;
+
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode as Code},
@@ -63,12 +66,15 @@ struct BridgeServer {
 
 #[derive(Default)]
 struct BridgeState {
+    participants: HashMap<String, Arc<tokio::sync::Mutex<participant::Session>>>,
+    health: HashMap<WorkerKey, Health>,
     workers: HashMap<(String, String), LegacyWorker>,
     active_jobs: HashMap<String, ActiveBridgeJob>,
 }
 
 #[derive(Clone)]
 struct LegacyWorker {
+    participant: bool,
     worker_id: String,
     member_id: String,
     trusted: bool,
@@ -99,6 +105,7 @@ struct ActiveBridgeJob {
 
 #[derive(Debug, Clone)]
 struct CallerAuth {
+    participant_trusted: bool,
     member_id: String,
     host_version: String,
     trusted: bool,
@@ -218,6 +225,7 @@ fn parse_health_auth(health: &Value) -> Result<CallerAuth, Code> {
         return Err(Code::FORBIDDEN);
     }
     Ok(CallerAuth {
+        participant_trusted: roles.iter().any(|r| r == "trusted_verifier"),
         member_id,
         host_version,
         trusted,
@@ -356,8 +364,52 @@ fn job_wire_json(spec: &WireJobSpec<'_>) -> Value {
     })
 }
 
+type WorkerKey = (String, String);
+#[derive(Default, Clone)]
+struct Health {
+    until: u64,
+    streak: u32,
+    faults: u64,
+    checked: u64,
+    last: u64,
+}
+
+fn audit(event: &str, key: &WorkerKey, lease: &ExecutionLease, outcome: Option<Outcome>) {
+    eprintln!(
+        "{}",
+        json!({"event":event,"member_id":key.0,"worker_id":key.1,
+        "request_id":lease.request_id,"attempt":lease.attempt,"epoch":lease.epoch,"outcome":outcome})
+    );
+}
+
 impl BridgeState {
+    fn cooling(&self, key: &WorkerKey, now: u64) -> bool {
+        self.health.get(key).is_some_and(|h| h.until > now)
+    }
+
+    fn record(&mut self, key: &WorkerKey, outcome: Outcome, now: u64) {
+        let h = self.health.entry(key.clone()).or_default();
+        h.last = now;
+        if outcome == Outcome::InfraFault {
+            h.faults += 1;
+            h.streak = h.streak.saturating_add(1);
+            // Give another poller the retry first. Repeated faults isolate this worker.
+            h.until = now + if h.streak >= 2 { 300 } else { 15 };
+        } else {
+            h.checked += 1;
+            h.streak = 0;
+        }
+    }
+
     fn reap(&mut self, now: u64) {
+        self.health
+            .retain(|_, h| now.saturating_sub(h.last) < 86400);
+        self.participants.retain(|_, slot| {
+            Arc::strong_count(slot) > 1
+                || slot
+                    .try_lock()
+                    .map_or(true, |session| now.saturating_sub(session.last_seen) < 300)
+        });
         self.workers
             .retain(|_, w| now.saturating_sub(w.last_heartbeat_at) <= WORKER_STALE_SECS);
         self.active_jobs
@@ -401,6 +453,48 @@ impl BridgeServer {
         }
     }
 
+    async fn renew_trusted(&self, lease: &ExecutionLease) -> Result<ExecutionLease, Code> {
+        let up = self.trusted.as_ref().ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/renew", up.url))
+            .bearer_auth(&up.worker_token)
+            .json(&json!({"request_id":lease.request_id,"lease_id":lease.lease_id}))
+            .send()
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?;
+        if !resp.status().is_success() {
+            return Err(Code::CONFLICT);
+        }
+        resp.json().await.map_err(|_| Code::BAD_GATEWAY)
+    }
+
+    async fn complete_trusted(
+        &self,
+        key: &WorkerKey,
+        lease: &ExecutionLease,
+        receipt: &Receipt,
+    ) -> Result<(), Code> {
+        let up = self.trusted.as_ref().ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let resp = self
+            .http
+            .post(format!("{}/v1/complete", up.url))
+            .bearer_auth(&up.worker_token)
+            .json(receipt)
+            .send()
+            .await
+            .map_err(|_| Code::BAD_GATEWAY)?;
+        if !resp.status().is_success() {
+            return Err(Code::CONFLICT);
+        }
+        self.state
+            .lock()
+            .unwrap()
+            .record(key, receipt.outcome, now_secs());
+        audit("completed", key, lease, Some(receipt.outcome));
+        Ok(())
+    }
+
     async fn claim_trusted_once(
         &self,
         upstream: &TrustedUpstream,
@@ -413,7 +507,7 @@ impl BridgeServer {
             .await
             .map_err(|_| Code::BAD_GATEWAY)?;
         if !claim_resp.status().is_success() {
-            return Ok(None);
+            return Err(Code::BAD_GATEWAY);
         }
         let claim_val: Value = claim_resp.json().await.map_err(|_| Code::BAD_GATEWAY)?;
         if claim_val.is_null() {
@@ -434,7 +528,7 @@ impl BridgeServer {
             .await
             .map_err(|_| Code::BAD_GATEWAY)?;
         if !payload_resp.status().is_success() {
-            return Ok(None);
+            return Err(Code::BAD_GATEWAY);
         }
         let payload: LeanPayloadReply = payload_resp.json().await.map_err(|_| Code::BAD_GATEWAY)?;
         if payload.request != claimed.request {
@@ -544,6 +638,7 @@ async fn legacy_heartbeat(
         st.workers.insert(
             key,
             LegacyWorker {
+                participant: false,
                 worker_id: worker_id.clone(),
                 member_id: caller.member_id.clone(),
                 trusted: caller.trusted,
@@ -608,12 +703,26 @@ async fn legacy_claim_job(
         .min(MAX_CLAIM_WAIT_SECS);
     let draft_worker_key = legacy_draft_worker_key(&caller.member_id, &worker_id);
 
+    let key = (caller.member_id.clone(), worker_id.clone());
+    let mut waited = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(wait_secs);
     loop {
+        if s.state.lock().unwrap().cooling(&key, now_secs()) {
+            return Ok(Json(json!({"job":null})));
+        }
         // 1) Trusted callers claim from trusted pm-verifier-server (:8791) first.
         if caller.trusted {
             if let Some(trusted_up) = &s.trusted {
                 if let Some((request, lease, payload)) = s.claim_trusted_once(trusted_up).await? {
+                    // A long poll can span revocation. Do not return the source
+                    // to a caller whose trust was removed while it waited.
+                    if waited {
+                        let current = s.authenticate(&headers).await?;
+                        if !current.trusted || current.member_id != caller.member_id {
+                            return Err(Code::FORBIDDEN);
+                        }
+                    }
+                    audit("assigned", &key, &lease, None);
                     let job_id = random_job_id();
                     let imports: Vec<String> = payload.allowed_imports.into_iter().collect();
                     let wire = job_wire_json(&WireJobSpec {
@@ -653,6 +762,7 @@ async fn legacy_claim_job(
             let job_id = random_job_id();
             let draft_slot_key = format!("{draft_worker_key}-{}", &job_id[3..11]);
             if let Some(claimed) = s.claim_draft_once(draft_up, &draft_slot_key).await? {
+                audit("draft_assigned", &key, &claimed.lease, None);
                 let wire = job_wire_json(&WireJobSpec {
                     job_id: &job_id,
                     worker_id: &worker_id,
@@ -690,6 +800,7 @@ async fn legacy_claim_job(
         }
         let sleep_for = (deadline - now_inst).min(CLAIM_POLL_INTERVAL);
         tokio::time::sleep(sleep_for).await;
+        waited = true;
     }
 }
 
@@ -725,22 +836,10 @@ async fn legacy_job_heartbeat(
 
     let renewed: ExecutionLease = match job.target {
         JobTarget::Trusted => {
-            let up = s.trusted.as_ref().ok_or(Code::SERVICE_UNAVAILABLE)?;
-            let resp = s
-                .http
-                .post(format!("{}/v1/renew", up.url))
-                .bearer_auth(&up.worker_token)
-                .json(&json!({
-                    "request_id": job.request.request_id,
-                    "lease_id": job.lease.lease_id,
-                }))
-                .send()
-                .await
-                .map_err(|_| Code::BAD_GATEWAY)?;
-            if !resp.status().is_success() {
-                return Err(Code::CONFLICT);
+            if !caller.trusted {
+                return Err(Code::FORBIDDEN);
             }
-            resp.json().await.map_err(|_| Code::BAD_GATEWAY)?
+            s.renew_trusted(&job.lease).await?
         }
         JobTarget::Draft => {
             let up = s.draft.as_ref().ok_or(Code::SERVICE_UNAVAILABLE)?;
@@ -796,7 +895,7 @@ async fn legacy_job_complete(
     let (outcome, failure_class, detail) = classify_legacy_result(result_obj)?;
 
     let job = {
-        let mut st = s.state.lock().unwrap();
+        let st = s.state.lock().unwrap();
         let matches = st.active_jobs.get(&job_id).is_some_and(|e| {
             e.member_id == caller.member_id
                 && e.worker_id == worker_id
@@ -805,7 +904,7 @@ async fn legacy_job_complete(
         if !matches {
             return Err(Code::CONFLICT);
         }
-        st.active_jobs.remove(&job_id).ok_or(Code::CONFLICT)?
+        st.active_jobs.get(&job_id).cloned().ok_or(Code::CONFLICT)?
     };
 
     let trusted_flag = matches!(outcome, Outcome::Passed | Outcome::Failed);
@@ -823,18 +922,8 @@ async fn legacy_job_complete(
             if !caller.trusted {
                 return Err(Code::FORBIDDEN);
             }
-            let up = s.trusted.as_ref().ok_or(Code::SERVICE_UNAVAILABLE)?;
-            let resp = s
-                .http
-                .post(format!("{}/v1/complete", up.url))
-                .bearer_auth(&up.worker_token)
-                .json(&receipt)
-                .send()
-                .await
-                .map_err(|_| Code::BAD_GATEWAY)?;
-            if !resp.status().is_success() {
-                return Err(Code::CONFLICT);
-            }
+            s.complete_trusted(&(job.member_id, job.worker_id), &job.lease, &receipt)
+                .await?;
         }
         JobTarget::Draft => {
             let up = s.draft.as_ref().ok_or(Code::SERVICE_UNAVAILABLE)?;
@@ -852,8 +941,12 @@ async fn legacy_job_complete(
             if !resp.status().is_success() {
                 return Err(Code::CONFLICT);
             }
+            let key = (job.member_id, job.worker_id);
+            audit("draft_completed", &key, &job.lease, Some(outcome));
+            s.state.lock().unwrap().record(&key, outcome, now_secs());
         }
     }
+    s.state.lock().unwrap().active_jobs.remove(&job_id);
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -866,10 +959,13 @@ async fn legacy_empty_claim(State(s): State<App>, headers: HeaderMap) -> Result<
 async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<Value>, Code> {
     s.verify_summary_auth(&headers)?;
     let now = now_secs();
-    let legacy_snapshot: Vec<LegacyWorker> = {
+    let legacy_snapshot: Vec<_> = {
         let mut st = s.state.lock().unwrap();
         st.reap(now);
-        st.workers.values().cloned().collect()
+        st.workers
+            .iter()
+            .map(|(key, w)| (w.clone(), st.health.get(key).cloned().unwrap_or_default()))
+            .collect()
     };
 
     let mut workers = Vec::new();
@@ -878,14 +974,20 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
     let mut busy_slots = 0i64;
     let mut total_slots = 0i64;
 
-    for w in legacy_snapshot {
+    for (w, h) in legacy_snapshot {
+        let cooling = h.until > now;
+        let probing = w.participant && w.selfcheck_id.is_none();
+        let ready = !cooling && !probing;
+        let eligible = ready && w.trusted && s.trusted.is_some();
         if w.trusted {
             trusted_workers += 1;
         } else {
             draft_workers += 1;
         }
         busy_slots += i64::from(w.active_jobs.max(0));
-        total_slots += i64::from(w.max_concurrency.max(1));
+        if ready {
+            total_slots += i64::from(w.max_concurrency.max(1));
+        }
         workers.push(json!({
             "worker_id": w.worker_id,
             "member_id": w.member_id,
@@ -895,7 +997,22 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
             "active_jobs": w.active_jobs,
             "max_concurrency": w.max_concurrency,
             "worker_version": w.worker_version,
-            "health_status": "HEALTHY",
+            "health_status": if cooling {"COOLDOWN"} else if probing {"STARTING"} else {"HEALTHY"},
+            "ready":ready,"probe_pending":probing,"trusted_dispatch":eligible,
+            "effective_kinds": if eligible {
+                if w.participant {
+                    vec!["L1", "L1_MATHLIB"]
+                } else {
+                    vec!["L1"]
+                }
+            } else if w.participant_shared_drafts {
+                vec!["L1", "L1_MATHLIB"]
+            } else {
+                vec![]
+            },
+            "cooldown_until":if cooling {Some(h.until)} else {None},
+            "cooldown_reason":if cooling {Some("ENV_FAULT")} else {None},
+            "verification_checks":h.checked,"environment_faults":h.faults,
             "last_heartbeat_at": w.last_heartbeat_at as f64,
         }));
     }
@@ -924,6 +1041,12 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or("volunteer-draft");
+                            if workers
+                                .iter()
+                                .any(|w| w["worker_id"] == wid && w["member_id"] == member_id)
+                            {
+                                continue;
+                            }
                             let ready = item.get("ready").and_then(Value::as_bool).unwrap_or(true);
                             let busy = item.get("busy").and_then(Value::as_bool).unwrap_or(false);
                             let seen = item.get("last_seen").and_then(Value::as_u64).unwrap_or(now);
@@ -946,6 +1069,7 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
                                 "status": if ready { "ONLINE" } else { "PROBING" },
                                 "ready": ready,
                                 "trusted": false,
+                                "trusted_dispatch":false,
                                 "participant_shared_drafts": true,
                                 "active_jobs": if ready && busy { 1 } else { 0 },
                                 "max_concurrency": 1,
@@ -979,6 +1103,11 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
 fn build_router(state: App) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/draft/enroll", post(participant::dispatch))
+        .route("/v1/draft/plan", post(participant::dispatch))
+        .route("/v1/claim", post(participant::dispatch))
+        .route("/v1/renew", post(participant::dispatch))
+        .route("/v1/complete", post(participant::dispatch))
         .route("/api/verifiers/heartbeat", post(legacy_heartbeat))
         .route("/api/verifiers/jobs/claim", post(legacy_claim_job))
         .route(
@@ -1087,6 +1216,24 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
+    fn faults_prefer_a_peer_and_only_consecutive_faults_escalate() {
+        let mut st = BridgeState::default();
+        let key = ("member".to_string(), "a".to_string());
+        st.record(&key, Outcome::InfraFault, 1);
+        assert!(st.cooling(&key, 15));
+        assert!(!st.cooling(&("member".into(), "b".into()), 15));
+        assert!(!st.cooling(&key, 16));
+        st.record(&key, Outcome::InfraFault, 16);
+        assert!(st.cooling(&key, 315));
+        st.record(&key, Outcome::Failed, 316);
+        assert!(!st.cooling(&key, 316));
+        st.record(&key, Outcome::InfraFault, 317);
+        assert!(!st.cooling(&key, 332));
+        assert_eq!(st.health[&key].checked, 1);
+        assert_eq!(st.health[&key].faults, 3);
+    }
+
+    #[test]
     fn health_auth_distinguishes_trusted_draft_and_prover_roles() {
         let trusted = parse_health_auth(&json!({
             "ok": true,
@@ -1096,7 +1243,12 @@ mod tests {
             "roles": ["prover", "trusted_verifier"]
         }))
         .unwrap();
-        assert!(trusted.trusted);
+        assert!(trusted.trusted && trusted.participant_trusted);
+        let admin = parse_health_auth(&json!({
+            "ok":true, "member_id":"admin", "role":"admin", "roles":["admin","draft_verifier"]
+        }))
+        .unwrap();
+        assert!(admin.trusted && !admin.participant_trusted);
         assert_eq!(trusted.member_id, "alice");
 
         let draft = parse_health_auth(&json!({
@@ -1497,5 +1649,240 @@ mod tests {
         });
         let (_, _, d2) = classify_legacy_result(m2.as_object().unwrap()).unwrap();
         assert_eq!(d2.as_deref(), Some("line 1 error\nline 2 error"));
+    }
+
+    #[tokio::test]
+    async fn participant_complete_conflict_clears_active_session() {
+        let host_app = Router::new().route(
+            "/api/health",
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "version": "4.0.0",
+                    "member_id": "alice",
+                    "role": "trusted_verifier",
+                    "roles": ["trusted_verifier"]
+                }))
+            }),
+        );
+        let host_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = host_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(host_listener, host_app).await.unwrap();
+        });
+
+        let req_src = "theorem t : True := by trivial\n";
+        let req_obj = Request {
+            schema_version: 1,
+            project_id: "p".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: "w1".into(),
+            work_version: 1,
+            delivery_id: "d1".into(),
+            request_id: "req-conflict-1".into(),
+            environment_id: "lean436".into(),
+            capability: "lean4:l1".into(),
+            content_sha256: hex::encode(Sha256::digest(req_src.as_bytes())),
+        };
+        let req_claim = req_obj.clone();
+        let req_payload = req_obj.clone();
+        let claimed_once = Arc::new(Mutex::new(false));
+        let claimed_flag = claimed_once.clone();
+        let complete_hits = Arc::new(Mutex::new(0usize));
+        let complete_hits_srv = complete_hits.clone();
+        let trusted_app = Router::new()
+            .route(
+                "/v1/claim",
+                post(move || {
+                    let req = req_claim.clone();
+                    let flag = claimed_flag.clone();
+                    async move {
+                        let mut done = flag.lock().unwrap();
+                        if *done {
+                            return Json(Value::Null);
+                        }
+                        *done = true;
+                        let now = now_secs();
+                        Json(json!({
+                            "request": req,
+                            "lease": {
+                                "request_id": req.request_id,
+                                "worker_id": "queue",
+                                "lease_id": pm_verifier_contract::protocol::format_lease_id(1),
+                                "epoch": 1,
+                                "attempt": 1,
+                                "acquired_at": now,
+                                "expires_at": now + 120
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/payload",
+                post(move || {
+                    let req = req_payload.clone();
+                    async move {
+                        Json(json!({
+                            "request": req,
+                            "source": req_src,
+                            "signatures": ["theorem t : True"],
+                            "allowed_imports": ["Mathlib"]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/complete",
+                post(move || {
+                    let hits = complete_hits_srv.clone();
+                    async move {
+                        *hits.lock().unwrap() += 1;
+                        Code::CONFLICT
+                    }
+                }),
+            );
+        let trusted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trusted_addr = trusted_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(trusted_listener, trusted_app).await.unwrap();
+        });
+
+        let server = Arc::new(BridgeServer {
+            http: reqwest::Client::new(),
+            host_url: format!("http://{host_addr}"),
+            target_tag: DEFAULT_TARGET_TAG.into(),
+            summary_token: None,
+            trusted: Some(TrustedUpstream {
+                url: format!("http://{trusted_addr}"),
+                worker_token: "w".repeat(32),
+            }),
+            draft: None,
+            state: Mutex::default(),
+        });
+        let app = build_router(server);
+        let pat = "pmt_test_conflict_token_000000000000";
+        let worker_id = hex::encode(Sha256::digest(pat.as_bytes()));
+
+        // 1. Pass initial trusted probe
+        let probe_plan = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/draft/plan")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_plan.status(), Code::OK);
+        let probe_claim = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/claim")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_claim.status(), Code::OK);
+        let pbody: Value = serde_json::from_slice(
+            &axum::body::to_bytes(probe_claim.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let preq: Request = serde_json::from_value(pbody["request"].clone()).unwrap();
+        let please: ExecutionLease = serde_json::from_value(pbody["lease"].clone()).unwrap();
+        let preceipt =
+            Receipt::from_request_and_lease(&preq, &please, Outcome::Passed, None, true, None);
+        let probe_comp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/complete")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&preceipt).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_comp.status(), Code::NO_CONTENT);
+
+        // 2. Claim a formal L1 job whose upstream /v1/complete returns 409 Conflict
+        let plan_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/draft/plan")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_resp.status(), Code::OK);
+        let claim_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/claim")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(claim_resp.status(), Code::OK);
+        let cbody: Value = serde_json::from_slice(
+            &axum::body::to_bytes(claim_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let creq: Request = serde_json::from_value(cbody["request"].clone()).unwrap();
+        let clease: ExecutionLease = serde_json::from_value(cbody["lease"].clone()).unwrap();
+        assert_eq!(clease.worker_id, worker_id);
+        let creceipt =
+            Receipt::from_request_and_lease(&creq, &clease, Outcome::Passed, None, true, None);
+        let comp_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/complete")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&creceipt).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(comp_resp.status(), Code::CONFLICT);
+        assert_eq!(*complete_hits.lock().unwrap(), 1);
+
+        // 3. Session must NOT remain wedged on the next poll; upstream empty -> 204
+        let next_plan = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/draft/plan")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_plan.status(), Code::NO_CONTENT);
     }
 }
