@@ -61,6 +61,7 @@ fn test_cfg(
         local_lean: None,
         specialized: None,
         poll_interval: Duration::from_millis(50),
+        wait_secs: 0,
         renew_interval: None,
         runner_allowlist: allowlist,
         runner_max_mem_bytes: DEFAULT_RUNNER_MAX_MEM_BYTES,
@@ -649,7 +650,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
         .build()
         .unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    let outcome = tick(&client, &cfg, &stop).unwrap();
+    let outcome = tick(&client, &cfg, &stop, false).unwrap();
     assert_eq!(outcome, TickOutcome::Processed);
     let (renew_count, completed_outcome) = server.join().unwrap();
     assert!(renew_count >= 1, "expected at least one /v1/renew call");
@@ -905,7 +906,10 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         .build()
         .unwrap();
     let stop = Arc::new(AtomicBool::new(false));
-    assert_eq!(tick(&client, &cfg, &stop), Err(ServiceError::LeaseLost));
+    assert_eq!(
+        tick(&client, &cfg, &stop, false),
+        Err(ServiceError::LeaseLost)
+    );
     server.join().unwrap();
 
     // Case 2: /v1/payload returns valid data-only payload -> worker merges LocalLeanConfig
@@ -957,8 +961,63 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         (saw_payload, completed_outcome)
     });
     cfg.base = reqwest::Url::parse(&format!("http://{addr2}/")).unwrap();
-    assert_eq!(tick(&client, &cfg, &stop), Ok(TickOutcome::Processed));
+    assert_eq!(
+        tick(&client, &cfg, &stop, false),
+        Ok(TickOutcome::Processed)
+    );
     let (saw_payload, outcome) = server2.join().unwrap();
     assert!(saw_payload);
     assert_eq!(outcome, Some(Outcome::InfraFault));
+}
+
+#[test]
+fn lean_plan_accepts_l1_draft_with_allow_sorry() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = "theorem goal : True := by sorry\n";
+    let req = Request {
+        capability: "lean4:l1-draft".into(),
+        environment_id: "lean436".into(),
+        content_sha256: hex::encode(Sha256::digest(src.as_bytes())),
+        ..sample_req("lean4:l1-draft", src.as_bytes())
+    };
+    let doc = json!({
+        "request": req,
+        "source": src,
+        "signatures": ["theorem goal : True"],
+        "allowed_imports": ["Mathlib"],
+        "lean": dir.path().join("lean"),
+        "directory": dir.path(),
+        "revision": "a".repeat(40),
+        "toolchain": "leanprover/lean4:v4.36.0",
+        "manifest_sha256": "b".repeat(64),
+        "memory_mb": MATHLIB_LEAN_MEMORY_MB,
+        "allow_sorry": true
+    });
+    let Plan::Lean(plan) = serde_json::from_value::<Plan>(doc).unwrap() else {
+        panic!("expected LeanPlan");
+    };
+    let cfg = test_cfg(dir.path().to_path_buf(), None, Some("lean436"), None);
+    assert!(validate_lean_plan(&plan, &req, &cfg));
+    // Trusted L1 worker configured with PM_VERIFY_CAPABILITY=lean4:l1 also accepts lean4:l1-draft.
+    let l1_cfg = test_cfg(
+        dir.path().to_path_buf(),
+        Some("lean4:l1"),
+        Some("lean436"),
+        None,
+    );
+    assert!(validate_lean_plan(&plan, &req, &l1_cfg));
+    // Specialized worker capability must never accept lean4:l1-draft.
+    let l2_cfg = test_cfg(
+        dir.path().to_path_buf(),
+        Some("lean4:l2"),
+        Some("lean436"),
+        None,
+    );
+    assert!(!validate_lean_plan(&plan, &req, &l2_cfg));
+    // Formal lean4:l1 must never accept allow_sorry=true.
+    let mut formal_req = req.clone();
+    formal_req.capability = "lean4:l1".into();
+    let mut formal_plan = plan;
+    formal_plan.request = formal_req.clone();
+    assert!(!validate_lean_plan(&formal_plan, &formal_req, &l1_cfg));
 }
