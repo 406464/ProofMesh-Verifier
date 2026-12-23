@@ -999,7 +999,17 @@ async fn pool_summary(State(s): State<App>, headers: HeaderMap) -> Result<Json<V
             "worker_version": w.worker_version,
             "health_status": if cooling {"COOLDOWN"} else if probing {"STARTING"} else {"HEALTHY"},
             "ready":ready,"probe_pending":probing,"trusted_dispatch":eligible,
-            "effective_kinds":if eligible {vec!["L1"]} else if w.participant_shared_drafts {vec!["L1","L1_MATHLIB"]} else {vec![]},
+            "effective_kinds": if eligible {
+                if w.participant {
+                    vec!["L1", "L1_MATHLIB"]
+                } else {
+                    vec!["L1"]
+                }
+            } else if w.participant_shared_drafts {
+                vec!["L1", "L1_MATHLIB"]
+            } else {
+                vec![]
+            },
             "cooldown_until":if cooling {Some(h.until)} else {None},
             "cooldown_reason":if cooling {Some("ENV_FAULT")} else {None},
             "verification_checks":h.checked,"environment_faults":h.faults,
@@ -1639,5 +1649,240 @@ mod tests {
         });
         let (_, _, d2) = classify_legacy_result(m2.as_object().unwrap()).unwrap();
         assert_eq!(d2.as_deref(), Some("line 1 error\nline 2 error"));
+    }
+
+    #[tokio::test]
+    async fn participant_complete_conflict_clears_active_session() {
+        let host_app = Router::new().route(
+            "/api/health",
+            get(|| async {
+                Json(json!({
+                    "ok": true,
+                    "version": "4.0.0",
+                    "member_id": "alice",
+                    "role": "trusted_verifier",
+                    "roles": ["trusted_verifier"]
+                }))
+            }),
+        );
+        let host_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = host_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(host_listener, host_app).await.unwrap();
+        });
+
+        let req_src = "theorem t : True := by trivial\n";
+        let req_obj = Request {
+            schema_version: 1,
+            project_id: "p".into(),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: "w1".into(),
+            work_version: 1,
+            delivery_id: "d1".into(),
+            request_id: "req-conflict-1".into(),
+            environment_id: "lean436".into(),
+            capability: "lean4:l1".into(),
+            content_sha256: hex::encode(Sha256::digest(req_src.as_bytes())),
+        };
+        let req_claim = req_obj.clone();
+        let req_payload = req_obj.clone();
+        let claimed_once = Arc::new(Mutex::new(false));
+        let claimed_flag = claimed_once.clone();
+        let complete_hits = Arc::new(Mutex::new(0usize));
+        let complete_hits_srv = complete_hits.clone();
+        let trusted_app = Router::new()
+            .route(
+                "/v1/claim",
+                post(move || {
+                    let req = req_claim.clone();
+                    let flag = claimed_flag.clone();
+                    async move {
+                        let mut done = flag.lock().unwrap();
+                        if *done {
+                            return Json(Value::Null);
+                        }
+                        *done = true;
+                        let now = now_secs();
+                        Json(json!({
+                            "request": req,
+                            "lease": {
+                                "request_id": req.request_id,
+                                "worker_id": "queue",
+                                "lease_id": pm_verifier_contract::protocol::format_lease_id(1),
+                                "epoch": 1,
+                                "attempt": 1,
+                                "acquired_at": now,
+                                "expires_at": now + 120
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/payload",
+                post(move || {
+                    let req = req_payload.clone();
+                    async move {
+                        Json(json!({
+                            "request": req,
+                            "source": req_src,
+                            "signatures": ["theorem t : True"],
+                            "allowed_imports": ["Mathlib"]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/complete",
+                post(move || {
+                    let hits = complete_hits_srv.clone();
+                    async move {
+                        *hits.lock().unwrap() += 1;
+                        Code::CONFLICT
+                    }
+                }),
+            );
+        let trusted_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trusted_addr = trusted_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(trusted_listener, trusted_app).await.unwrap();
+        });
+
+        let server = Arc::new(BridgeServer {
+            http: reqwest::Client::new(),
+            host_url: format!("http://{host_addr}"),
+            target_tag: DEFAULT_TARGET_TAG.into(),
+            summary_token: None,
+            trusted: Some(TrustedUpstream {
+                url: format!("http://{trusted_addr}"),
+                worker_token: "w".repeat(32),
+            }),
+            draft: None,
+            state: Mutex::default(),
+        });
+        let app = build_router(server);
+        let pat = "pmt_test_conflict_token_000000000000";
+        let worker_id = hex::encode(Sha256::digest(pat.as_bytes()));
+
+        // 1. Pass initial trusted probe
+        let probe_plan = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/draft/plan")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_plan.status(), Code::OK);
+        let probe_claim = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/claim")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_claim.status(), Code::OK);
+        let pbody: Value = serde_json::from_slice(
+            &axum::body::to_bytes(probe_claim.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let preq: Request = serde_json::from_value(pbody["request"].clone()).unwrap();
+        let please: ExecutionLease = serde_json::from_value(pbody["lease"].clone()).unwrap();
+        let preceipt =
+            Receipt::from_request_and_lease(&preq, &please, Outcome::Passed, None, true, None);
+        let probe_comp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/complete")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&preceipt).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_comp.status(), Code::NO_CONTENT);
+
+        // 2. Claim a formal L1 job whose upstream /v1/complete returns 409 Conflict
+        let plan_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/draft/plan")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(plan_resp.status(), Code::OK);
+        let claim_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/claim")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(claim_resp.status(), Code::OK);
+        let cbody: Value = serde_json::from_slice(
+            &axum::body::to_bytes(claim_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let creq: Request = serde_json::from_value(cbody["request"].clone()).unwrap();
+        let clease: ExecutionLease = serde_json::from_value(cbody["lease"].clone()).unwrap();
+        assert_eq!(clease.worker_id, worker_id);
+        let creceipt =
+            Receipt::from_request_and_lease(&creq, &clease, Outcome::Passed, None, true, None);
+        let comp_resp = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/complete")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&creceipt).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(comp_resp.status(), Code::CONFLICT);
+        assert_eq!(*complete_hits.lock().unwrap(), 1);
+
+        // 3. Session must NOT remain wedged on the next poll; upstream empty -> 204
+        let next_plan = app
+            .oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/v1/draft/plan")
+                    .header("authorization", format!("Bearer {pat}"))
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_plan.status(), Code::NO_CONTENT);
     }
 }

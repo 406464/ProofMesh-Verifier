@@ -287,7 +287,15 @@ async fn handle(
             if job.probe {
                 job.lease.expires_at = now + 120;
             } else {
-                job.lease = s.renew_trusted(&job.lease).await?;
+                match s.renew_trusted(&job.lease).await {
+                    Ok(lease) => job.lease = lease,
+                    Err(code) => {
+                        if code == Code::CONFLICT {
+                            session.active = None;
+                        }
+                        return Err(code);
+                    }
+                }
             }
             Ok(Json(job.wire_lease(id)).into_response())
         }
@@ -308,10 +316,13 @@ async fn handle(
                 }
             } else {
                 receipt.worker_id = job.lease.worker_id.clone();
-                s.complete_trusted(key, &job.lease, &receipt).await?;
-                if receipt.outcome == Outcome::InfraFault {
+                let completed = s.complete_trusted(key, &job.lease, &receipt).await;
+                if completed.is_ok() && receipt.outcome == Outcome::InfraFault {
                     session.ready = false;
                 }
+                session.active = None;
+                completed?;
+                return Ok(Code::NO_CONTENT.into_response());
             }
             let failed_probe = job.probe && !session.ready;
             session.active = None;

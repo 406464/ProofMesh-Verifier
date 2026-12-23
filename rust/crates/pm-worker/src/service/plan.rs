@@ -522,7 +522,11 @@ pub(super) fn execute_runner(
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let mut job = RunnerJob(Some(child));
-    if stdin.is_some_and(|mut pipe| pipe.write_all(&job_bytes).is_err()) {
+    if stdin.is_some_and(|mut pipe| match pipe.write_all(&job_bytes) {
+        Ok(()) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(_) => true,
+    }) {
         let _ = job.finish();
         return (Outcome::InfraFault, Some(FailureClass::Environment));
     }
