@@ -25,6 +25,10 @@ const MAX_ALLOWED_IMPORTS: usize = 256;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeanPayload {
@@ -35,6 +39,10 @@ pub struct LeanPayload {
     pub allowed_imports: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_module: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_sorry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitter_member_id: Option<String>,
 }
 
 impl LeanPayload {
@@ -42,6 +50,19 @@ impl LeanPayload {
         self.request.validate().map_err(|_| "invalid request")?;
         let lane = LeanLane::from_scope(&self.request.capability, &self.request.environment_id)
             .ok_or("unsupported capability for lean payload")?;
+        if self.allow_sorry && !lane.is_draft() {
+            return Err("allow_sorry is only permitted for lean4:l1-draft");
+        }
+        if let Some(member) = &self.submitter_member_id {
+            let trimmed = member.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || trimmed != member
+                || !member.bytes().all(|b| b.is_ascii_graphic())
+            {
+                return Err("invalid submitter_member_id");
+            }
+        }
         if self.source.is_empty()
             || self.source.len() > MAX_SOURCE_BYTES
             || self.source.as_bytes().contains(&0)
@@ -69,6 +90,14 @@ impl LeanPayload {
             return Err("invalid allowed_imports");
         }
         Ok(())
+    }
+
+    /// Strips host-only scheduling metadata (`submitter_member_id`) before
+    /// sending the data-only payload across the worker boundary.
+    pub fn for_worker(&self) -> Self {
+        let mut out = self.clone();
+        out.submitter_member_id = None;
+        out
     }
 }
 
@@ -253,6 +282,8 @@ mod tests {
             signatures: vec!["theorem goal : True".into()],
             allowed_imports: BTreeSet::from(["Init".into(), "Mathlib".into()]),
             target_module: None,
+            allow_sorry: false,
+            submitter_member_id: None,
         }
     }
 

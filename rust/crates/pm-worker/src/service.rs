@@ -19,6 +19,7 @@ use pm_verifier_contract::protocol::{
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     env, fmt,
@@ -28,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -37,6 +38,8 @@ use std::{
 const DEFAULT_POLL_MS: u64 = 1_000;
 const MIN_POLL_MS: u64 = 50;
 const MAX_POLL_MS: u64 = 60_000;
+const DEFAULT_WAIT_SECS: u64 = 20;
+const MAX_WAIT_SECS: u64 = 25;
 const MAX_BACKOFF_SECS: u64 = 30;
 const MAX_RENEW_SECS: u64 = 60;
 const DEFAULT_RUNNER_MAX_MEM_BYTES: u64 = 4 << 30;
@@ -149,6 +152,7 @@ struct ServiceConfig {
     local_lean: Option<LocalLeanConfig>,
     specialized: Option<lanes::Specialized>,
     poll_interval: Duration,
+    wait_secs: u64,
     renew_interval: Option<Duration>,
     runner_allowlist: Option<BTreeSet<PathBuf>>,
     runner_max_mem_bytes: u64,
@@ -175,17 +179,18 @@ impl ServiceConfig {
             return Err(ServiceError::Config("invalid verifier origin"));
         }
 
-        let token = env::var("PM_VERIFY_WORKER_TOKEN")
-            .ok()
-            .filter(|s| s.len() >= 32 && s.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or(ServiceError::Config(
-                "missing or invalid PM_VERIFY_WORKER_TOKEN",
-            ))?;
+        let token = load_worker_token()?;
 
         let worker_id = match options.worker_id {
             Some(v) => v,
-            None => env::var("PM_VERIFY_WORKER_ID")
-                .map_err(|_| ServiceError::Config("missing PM_VERIFY_WORKER_ID"))?,
+            None => match optional_env_var("PM_VERIFY_WORKER_ID")? {
+                Some(v) => v,
+                None if token.starts_with("pmt_") => {
+                    let digest = hex::encode(Sha256::digest(token.as_bytes()));
+                    format!("draft-{}", &digest[..12])
+                }
+                None => return Err(ServiceError::Config("missing PM_VERIFY_WORKER_ID")),
+            },
         };
         if !is_valid_identifier(&worker_id) {
             return Err(ServiceError::Config("invalid worker_id"));
@@ -262,6 +267,18 @@ impl ServiceConfig {
             ));
         }
 
+        let wait_secs = match optional_env_var("PM_VERIFY_WAIT_SECS")? {
+            Some(raw) => raw
+                .parse::<u64>()
+                .map_err(|_| ServiceError::Config("invalid PM_VERIFY_WAIT_SECS"))?,
+            None => DEFAULT_WAIT_SECS,
+        };
+        if wait_secs > MAX_WAIT_SECS {
+            return Err(ServiceError::Config(
+                "PM_VERIFY_WAIT_SECS out of allowed range [0, 25]",
+            ));
+        }
+
         let runner_allowlist = parse_runner_allowlist_env(env::var("PM_VERIFY_RUNNER_ALLOWLIST"))?;
         let runner_max_mem_bytes =
             parse_runner_max_mem_bytes(optional_env_var("PM_VERIFY_RUNNER_MAX_MEM_BYTES")?)?;
@@ -280,11 +297,46 @@ impl ServiceConfig {
             local_lean,
             specialized,
             poll_interval: Duration::from_millis(poll_ms),
+            wait_secs,
             renew_interval: renew_secs.map(Duration::from_secs),
             runner_allowlist,
             runner_max_mem_bytes,
             heartbeat_file,
         })
+    }
+}
+
+fn load_worker_token() -> Result<String, ServiceError> {
+    let raw = match optional_env_var("PM_VERIFY_WORKER_TOKEN")? {
+        Some(val) => val,
+        None => {
+            let path_raw = optional_env_var("PM_VERIFY_WORKER_TOKEN_FILE")?.ok_or(
+                ServiceError::Config("missing or invalid PM_VERIFY_WORKER_TOKEN"),
+            )?;
+            let path = PathBuf::from(path_raw);
+            if !is_safe_abs_path(&path) {
+                return Err(ServiceError::Config(
+                    "PM_VERIFY_WORKER_TOKEN_FILE must be an absolute path",
+                ));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+                .map_err(|_| ServiceError::Config("failed to read PM_VERIFY_WORKER_TOKEN_FILE"))?;
+            let mut text = String::new();
+            file.take(4097)
+                .read_to_string(&mut text)
+                .map_err(|_| ServiceError::Config("failed to read PM_VERIFY_WORKER_TOKEN_FILE"))?;
+            text.trim().to_owned()
+        }
+    };
+    if raw.len() >= 32 && raw.bytes().all(|b| b.is_ascii_graphic()) {
+        Ok(raw)
+    } else {
+        Err(ServiceError::Config(
+            "missing or invalid PM_VERIFY_WORKER_TOKEN",
+        ))
     }
 }
 
@@ -468,6 +520,11 @@ struct Claim {
     request: Request,
 }
 
+pub(super) fn capability_matches(configured: &str, claimed: &str) -> bool {
+    configured == claimed
+        || (matches!(configured, "lean4:l1" | "lean4:l1-glue") && claimed == "lean4:l1-draft")
+}
+
 fn check_status(
     resp: reqwest::blocking::Response,
 ) -> Result<reqwest::blocking::Response, ServiceError> {
@@ -645,7 +702,11 @@ fn tick(
     client: &Client,
     cfg: &ServiceConfig,
     stop: &Arc<AtomicBool>,
+    long_poll: bool,
 ) -> Result<TickOutcome, ServiceError> {
+    if should_stop(stop) {
+        return Ok(TickOutcome::Stopped);
+    }
     let claim_url = cfg
         .base
         .join("v1/claim")
@@ -671,11 +732,37 @@ fn tick(
                 cfg.environment.as_deref().unwrap_or_default(),
             )
             .header("x-pm-worker-id", &cfg.worker_id);
+    } else {
+        claim = claim.header("x-pm-capabilities", "allow-sorry,probe");
     }
-    let claim_resp = claim
-        .bearer_auth(&cfg.token)
-        .send()
-        .map_err(|_| ServiceError::Transport)?;
+    let wait_enabled = long_poll && cfg.wait_secs > 0;
+    if wait_enabled {
+        claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
+    }
+    let claim_req = claim.bearer_auth(&cfg.token);
+    let claim_resp = if wait_enabled {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(claim_req.send());
+        });
+        loop {
+            if should_stop(stop) {
+                return Ok(TickOutcome::Stopped);
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(resp)) => break resp,
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if should_stop(stop) {
+                        return Ok(TickOutcome::Stopped);
+                    }
+                    return Err(ServiceError::Transport);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    } else {
+        claim_req.send().map_err(|_| ServiceError::Transport)?
+    };
     let claim_resp = check_status(claim_resp)?;
     let Some(Claim { lease, request }) = claim_resp
         .json::<Option<Claim>>()
@@ -691,7 +778,7 @@ fn tick(
         || !cfg
             .capability
             .as_deref()
-            .is_none_or(|c| c == request.capability)
+            .is_none_or(|c| capability_matches(c, &request.capability))
         || !cfg
             .environment
             .as_deref()
@@ -726,7 +813,10 @@ fn tick(
         None => match cfg.local_lean.as_ref() {
             Some(local_lean)
                 if cfg.specialized.is_some()
-                    || matches!(request.capability.as_str(), "lean4:l1" | "lean4:l1-glue") =>
+                    || matches!(
+                        request.capability.as_str(),
+                        "lean4:l1" | "lean4:l1-glue" | "lean4:l1-draft"
+                    ) =>
             {
                 match fetch_remote_lean_payload(client, cfg, local_lean, &lease, &request) {
                     RemotePayloadFetch::Found(plan) => Some(*plan),
@@ -818,13 +908,15 @@ fn run_loop(
     let mut backoff = cfg.poll_interval;
     while !should_stop(stop) {
         touch_heartbeat(&cfg.heartbeat_file);
-        match tick(client, cfg, stop) {
+        match tick(client, cfg, stop, true) {
             Ok(TickOutcome::Processed) => {
                 backoff = cfg.poll_interval;
             }
             Ok(TickOutcome::Idle) => {
                 backoff = cfg.poll_interval;
-                sleep_interruptible(cfg.poll_interval, stop);
+                if cfg.wait_secs == 0 {
+                    sleep_interruptible(cfg.poll_interval, stop);
+                }
             }
             Ok(TickOutcome::Stopped) => break,
             Err(ServiceError::LeaseLost) => {
@@ -846,14 +938,14 @@ pub fn run(options: Options, continuous: bool) -> Result<(), ServiceError> {
     let cfg = ServiceConfig::load(options)?;
     install_signal_handlers()?;
     let client = Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(35))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| ServiceError::Transport)?;
     let stop = Arc::new(AtomicBool::new(false));
 
     if !continuous {
-        let _ = tick(&client, &cfg, &stop)?;
+        let _ = tick(&client, &cfg, &stop, false)?;
         return Ok(());
     }
 

@@ -3,6 +3,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeanLane {
     L1,
+    L1Draft,
     Axioms,
     L2,
     BuildL1,
@@ -14,6 +15,7 @@ impl LeanLane {
     pub fn from_scope(capability: &str, environment: &str) -> Option<Self> {
         match capability {
             "lean4:l1" | "lean4:l1-glue" => Some(Self::L1),
+            "lean4:l1-draft" => Some(Self::L1Draft),
             "lean4:axioms" => Some(Self::Axioms),
             "lean4:l2" => Some(Self::L2),
             "lean4:certificate" => Some(Self::Certificate),
@@ -29,12 +31,21 @@ impl LeanLane {
     pub fn name(self) -> &'static str {
         match self {
             Self::L1 => "L1",
+            Self::L1Draft => "L1_MATHLIB",
             Self::Axioms => "AXIOMS",
             Self::L2 => "L2",
             Self::BuildL1 => "BUILD_L1",
             Self::BuildL2 => "BUILD_L2",
             Self::Certificate => "CERTIFICATE",
         }
+    }
+
+    pub fn is_l1_family(self) -> bool {
+        matches!(self, Self::L1 | Self::L1Draft)
+    }
+
+    pub fn is_draft(self) -> bool {
+        self == Self::L1Draft
     }
 
     pub fn is_build(self) -> bool {
@@ -44,7 +55,7 @@ impl LeanLane {
     /// A build only references a deployed module. Proof targets come from
     /// the frozen signature and never from a command or executable argument.
     pub fn valid_target(self, target: Option<&str>, signatures: &[String]) -> bool {
-        if self == Self::L1 {
+        if self.is_l1_family() {
             return !signatures.is_empty() && target.is_none_or(valid_module_name);
         }
         let Some(name) = target.filter(|name| valid_module_name(name)) else {
@@ -128,5 +139,12 @@ mod tests {
             target,
             &["theorem Conjectures.Demo.Test (h : True) : True".into()]
         ));
+        assert!(L1Draft.is_l1_family() && L1Draft.is_draft());
+        assert_eq!(
+            super::LeanLane::from_scope("lean4:l1-draft", "lean436"),
+            Some(L1Draft)
+        );
+        assert!(L1Draft.valid_target(None, &["theorem goal : True".into()]));
+        assert!(!L1Draft.valid_target(None, &[]));
     }
 }

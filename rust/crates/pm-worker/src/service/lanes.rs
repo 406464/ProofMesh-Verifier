@@ -71,7 +71,7 @@ impl Specialized {
         let lane = LeanLane::from_scope(cap, environment.unwrap_or_default()).ok_or(
             ServiceError::Config("unsupported Lean capability or missing build tier"),
         )?;
-        if lane == LeanLane::L1 {
+        if lane.is_l1_family() {
             return Ok(None);
         }
         let Some(local) = local.filter(|l| environment.is_some() && executable(&l.lean)) else {
@@ -211,7 +211,7 @@ impl Specialized {
                     Err(class) => failure(class),
                 }
             }
-            LeanLane::L1 => UNAVAILABLE,
+            LeanLane::L1 | LeanLane::L1Draft => UNAVAILABLE,
         }
     }
 }

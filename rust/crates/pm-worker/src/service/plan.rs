@@ -198,15 +198,15 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
     };
     plan.request == *request
         && lane.valid_target(plan.target_module.as_deref(), &plan.signatures)
-        && (if lane == LeanLane::L1 {
-            cfg.specialized.is_none()
+        && (if lane.is_l1_family() {
+            cfg.specialized.is_none() && (lane.is_draft() || !plan.allow_sorry)
         } else {
             !plan.allow_sorry && cfg.specialized.as_ref().is_some_and(|s| s.lane == lane)
         })
         && cfg
             .capability
             .as_deref()
-            .is_none_or(|c| c == request.capability)
+            .is_none_or(|c| super::capability_matches(c, &request.capability))
         && cfg
             .environment
             .as_deref()
