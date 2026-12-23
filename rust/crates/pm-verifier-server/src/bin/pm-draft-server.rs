@@ -199,7 +199,12 @@ impl Server {
             });
         }
         let health: Value = resp.json().await.map_err(|_| Code::BAD_GATEWAY)?;
-        if health["ok"] != true || health["role"] != "draft_verifier" {
+        // A combined PAT can have a non-verifier primary role (e.g. planner).
+        let draft = health["role"] == "draft_verifier"
+            || health["roles"]
+                .as_array()
+                .is_some_and(|roles| roles.iter().any(|role| role == "draft_verifier"));
+        if health["ok"] != true || !draft {
             return Err(Code::FORBIDDEN);
         }
         let member_id = health["member_id"]
@@ -346,6 +351,15 @@ impl Pool {
         worker.last_seen = now();
         let mut job = worker.active.take().unwrap().job;
         let is_legacy = id.starts_with("legacy-");
+        if !job.probe && !is_legacy {
+            let short_id: String = id.chars().take(12).collect();
+            eprintln!(
+                "{}",
+                json!({"event":"draft_completed", "member_id":worker.member_id,
+                "worker_id":format!("draft-{short_id}"),"request_id":r.request_id,
+                "attempt":r.attempt,"epoch":r.epoch,"outcome":r.outcome})
+            );
+        }
         if job.probe {
             worker.ready = r.outcome == Outcome::Passed;
             if !worker.ready {
