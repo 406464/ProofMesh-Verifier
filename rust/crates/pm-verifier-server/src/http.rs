@@ -36,7 +36,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, Semaphore};
@@ -68,6 +71,8 @@ pub struct Config {
     pub quarantine: QuarantineStore,
     pub notify_trusted: Notify,
     pub notify_draft: Notify,
+    pub shutdown: Arc<Notify>,
+    pub shutting_down: AtomicBool,
 }
 
 impl Config {
@@ -655,6 +660,9 @@ async fn claim(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
 
     loop {
+        if cfg.shutting_down.load(Ordering::Acquire) {
+            return Ok(Json(Value::Null));
+        }
         if let Some(dispatch) =
             claim_once_for_worker(&cfg, &identity, &headers, supports_allow_sorry).await?
         {
@@ -664,13 +672,18 @@ async fn claim(State(cfg): State<App>, headers: HeaderMap) -> Result<Json<Value>
             })));
         }
         let now_inst = Instant::now();
-        if now_inst >= deadline {
+        if now_inst >= deadline || cfg.shutting_down.load(Ordering::Acquire) {
             return Ok(Json(Value::Null));
         }
         let remaining = deadline - now_inst;
         let trusted_notified = cfg.notify_trusted.notified();
         let draft_notified = cfg.notify_draft.notified();
+        let shutdown_notified = cfg.shutdown.notified();
         tokio::select! {
+            biased;
+            _ = shutdown_notified => {
+                return Ok(Json(Value::Null));
+            }
             _ = tokio::time::sleep(remaining) => {
                 return Ok(Json(Value::Null));
             }

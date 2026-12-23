@@ -45,7 +45,10 @@ use std::{
     net::SocketAddr,
     path::{Component, PathBuf},
     process::ExitCode,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -420,6 +423,8 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         quarantine,
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
+        shutdown: Arc::new(Notify::new()),
+        shutting_down: AtomicBool::new(false),
     });
     Ok(LoadedServer {
         cfg,
@@ -514,11 +519,12 @@ async fn run() -> Result<(), StartupError> {
         eprintln!("pm-verifier-server: warning: binding plaintext HTTP on non-loopback address");
     }
 
-    let shutdown = Arc::new(Notify::new());
-    let shutdown_trigger = shutdown.clone();
+    let shutdown = loaded.cfg.shutdown.clone();
+    let shutdown_cfg = loaded.cfg.clone();
     tokio::spawn(async move {
         shutdown_signal().await;
-        shutdown_trigger.notify_waiters();
+        shutdown_cfg.shutting_down.store(true, Ordering::Release);
+        shutdown_cfg.shutdown.notify_waiters();
     });
 
     // Background periodic pruner to keep queue.json well below 4096 entries.

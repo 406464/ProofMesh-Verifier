@@ -32,7 +32,10 @@ use std::{
     io::{Read, Write},
     net::SocketAddr,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 use tokio::{
@@ -79,6 +82,8 @@ fn static_test_app(dir: &Path, key: &str, kid: Option<&str>) -> App {
         quarantine: QuarantineStore::load(dir).unwrap(),
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
+        shutdown: Arc::new(Notify::new()),
+        shutting_down: AtomicBool::new(false),
     })
 }
 
@@ -179,6 +184,8 @@ fn unified_test_app(
         quarantine: QuarantineStore::load(dir).unwrap(),
         notify_trusted: Notify::new(),
         notify_draft: Notify::new(),
+        shutdown: Arc::new(Notify::new()),
+        shutting_down: AtomicBool::new(false),
     })
 }
 
@@ -1278,5 +1285,38 @@ async fn auth_runs_before_body_extraction_and_static_worker_skips_cooldown() {
     assert_eq!(
         second["lease"]["attempt"], 2,
         "static worker must immediately claim retry without volunteer cooldown"
+    );
+}
+
+#[tokio::test]
+async fn long_poll_claim_wakes_immediately_on_shutdown() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, Some("k1"));
+    let router = build_router(cfg.clone());
+    let shutdown_cfg = cfg.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        shutdown_cfg.shutting_down.store(true, Ordering::Release);
+        shutdown_cfg.shutdown.notify_waiters();
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/claim")
+        .header(header::AUTHORIZATION, format!("Bearer {WORKER_TOKEN}"))
+        .header("x-pm-wait-secs", "20")
+        .body(Body::empty())
+        .unwrap();
+    let started = std::time::Instant::now();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), Code::OK);
+    let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        Value::Null
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "long-poll claim should wake promptly on shutdown, took {:?}",
+        started.elapsed()
     );
 }

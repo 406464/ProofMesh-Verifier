@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -704,6 +704,9 @@ fn tick(
     stop: &Arc<AtomicBool>,
     long_poll: bool,
 ) -> Result<TickOutcome, ServiceError> {
+    if should_stop(stop) {
+        return Ok(TickOutcome::Stopped);
+    }
     let claim_url = cfg
         .base
         .join("v1/claim")
@@ -732,13 +735,34 @@ fn tick(
     } else {
         claim = claim.header("x-pm-capabilities", "allow-sorry,probe");
     }
-    if long_poll && cfg.wait_secs > 0 {
+    let wait_enabled = long_poll && cfg.wait_secs > 0;
+    if wait_enabled {
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
     }
-    let claim_resp = claim
-        .bearer_auth(&cfg.token)
-        .send()
-        .map_err(|_| ServiceError::Transport)?;
+    let claim_req = claim.bearer_auth(&cfg.token);
+    let claim_resp = if wait_enabled {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(claim_req.send());
+        });
+        loop {
+            if should_stop(stop) {
+                return Ok(TickOutcome::Stopped);
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(resp)) => break resp,
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if should_stop(stop) {
+                        return Ok(TickOutcome::Stopped);
+                    }
+                    return Err(ServiceError::Transport);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+    } else {
+        claim_req.send().map_err(|_| ServiceError::Transport)?
+    };
     let claim_resp = check_status(claim_resp)?;
     let Some(Claim { lease, request }) = claim_resp
         .json::<Option<Claim>>()

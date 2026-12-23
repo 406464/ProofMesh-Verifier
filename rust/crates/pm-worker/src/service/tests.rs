@@ -1021,3 +1021,39 @@ fn lean_plan_accepts_l1_draft_with_allow_sorry() {
     formal_plan.request = formal_req.clone();
     assert!(!validate_lean_plan(&formal_plan, &formal_req, &l1_cfg));
 }
+
+#[test]
+fn long_poll_claim_stops_promptly_when_stop_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let (_path, _body, _stream) = read_http_req(stream);
+            // Hold the connection open without responding, simulating a 20s long poll.
+            thread::sleep(Duration::from_secs(3));
+        }
+    });
+    let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
+    cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
+    cfg.wait_secs = 20;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(35))
+        .build()
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_trigger = stop.clone();
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        stop_trigger.store(true, Ordering::Release);
+    });
+    let started = Instant::now();
+    assert_eq!(run_loop(&client, &cfg, &stop), Ok(()));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "run_loop should exit promptly on stop during long-poll, took {:?}",
+        started.elapsed()
+    );
+    stopper.join().unwrap();
+    drop(server);
+}
