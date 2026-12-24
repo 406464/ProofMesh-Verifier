@@ -225,6 +225,7 @@ pub struct Options {
     pub url: Option<String>,
     pub plans: Option<PathBuf>,
     pub worker_id: Option<String>,
+    pub display_name: Option<String>,
     pub capability: Option<String>,
     pub environment: Option<String>,
     pub poll_ms: Option<u64>,
@@ -242,12 +243,13 @@ impl Options {
             }
             let value = args
                 .next()
-                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .filter(|s| !s.starts_with('-') && (!s.is_empty() || flag == "--display-name"))
                 .ok_or(ServiceError::Config("missing or invalid flag value"))?;
             match flag.as_str() {
                 "--url" => options.url = Some(value),
                 "--plans" => options.plans = Some(PathBuf::from(value)),
                 "--worker-id" => options.worker_id = Some(value),
+                "--display-name" => options.display_name = Some(value),
                 "--capability" => options.capability = Some(value),
                 "--environment" => options.environment = Some(value),
                 "--poll-ms" => {
@@ -279,6 +281,7 @@ struct ServiceConfig {
     base: reqwest::Url,
     token: String,
     worker_id: String,
+    display_name_header: Mutex<Option<String>>,
     capability: Option<String>,
     environment: Option<String>,
     plans: Option<PathBuf>,
@@ -320,6 +323,21 @@ impl ServiceConfig {
         }
 
         let token = load_worker_token()?;
+        let display_name = match options.display_name {
+            Some(v) => Some(v),
+            None => match env::var("PM_VERIFY_DISPLAY_NAME") {
+                Ok(v) => Some(v),
+                Err(env::VarError::NotPresent) => None,
+                Err(env::VarError::NotUnicode(_)) => {
+                    return Err(ServiceError::Config("non-UTF-8 env var"))
+                }
+            },
+        };
+        let display_name_header = if token.starts_with("pmt_") {
+            display_name.map(|v| encode_display_name_header(&v))
+        } else {
+            None
+        };
 
         let worker_id = match options.worker_id {
             Some(v) => v,
@@ -469,6 +487,7 @@ impl ServiceConfig {
             base,
             token,
             worker_id,
+            display_name_header: Mutex::new(display_name_header),
             capability,
             environment,
             plans,
@@ -488,6 +507,16 @@ impl ServiceConfig {
             pressure: Arc::new(Mutex::new(MemoryPressure::default())),
             ledger,
         })
+    }
+}
+
+fn encode_display_name_header(value: &str) -> String {
+    let filtered: String = value.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = filtered.trim().chars().take(64).collect();
+    if cleaned.is_empty() {
+        "-".to_owned()
+    } else {
+        hex::encode(cleaned.as_bytes())
     }
 }
 
@@ -1628,6 +1657,9 @@ fn tick(
         .map_err(|_| ServiceError::Config("invalid complete endpoint"))?;
 
     let mut claim = scoped_request(client.post(claim_url), cfg);
+    if let Some(name) = cfg.display_name_header.lock().unwrap().as_ref() {
+        claim = claim.header("x-pm-display-name-hex", name);
+    }
     let wait_enabled = long_poll && cfg.wait_secs > 0;
     if wait_enabled {
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
@@ -1704,6 +1736,8 @@ fn tick(
         }
         Err(err) => return Err(err),
     };
+    // A shared PAT must not reassert its name after a successful poll.
+    *cfg.display_name_header.lock().unwrap() = None;
     let Some(Claim { lease, request }) = maybe_claim else {
         return if shutdown.phase() != ShutdownPhase::Running {
             Ok(TickOutcome::Stopped)
