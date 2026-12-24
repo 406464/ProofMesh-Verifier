@@ -1,11 +1,13 @@
-# 独立 HTTP 队列服务面（#7 切片）
+# 独立 HTTP 队列服务面（`pm-verifier-contract serve`，`#7` 切片）
 
-本切片把已有的 11 项绑定协议（`Request` / `Receipt`）与离线队列（`QueueStore` / `TrustPolicy`）暴露为可部署的独立 HTTP 服务面，供后续主仓桥接（ProofMesh#985）以网络方式派发与查询，不再依赖本机 CLI 子进程。服务不新增第三方依赖，不改 CLI 输出与 `queue.json` 格式，也不直连或回写 ProofMesh。
+> **适用边界**：本文档描述根 crate `pm-verifier-contract` 的离线/协议对拍 HTTP 服务面（默认 `offline_only`，不执行 Lean/Runner、不做 HMAC 签发）。现行生产受信验证服务与草稿池由 `pm-verifier-server` + `pm-worker --service` 承载，部署与接口见 [deploy/README.md](../deploy/README.md) 与 [受信 Lean 验证服务](TRUSTED_LEAN_LANES.md)。
+
+本切片把已有的 11 项绑定协议（`Request` / `Receipt`）与离线队列（`QueueStore` / `TrustPolicy`）暴露为可部署的独立 HTTP 服务面，供早期主仓桥接（ProofMesh#985）以网络方式派发与查询，不再依赖本机 CLI 子进程。服务不新增第三方依赖，不改 CLI 输出与 `queue.json` 格式，也不直连或回写 ProofMesh。
 
 ## 启动
 
 ```sh
-cargo build --locked --release
+cargo build --locked --release -p pm-verifier-contract --bin pm-verifier-contract
 export PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>'
 ./target/release/pm-verifier-contract serve \
   --state-dir /var/lib/pm-verifier/queue \
@@ -110,7 +112,7 @@ export PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>'
 
 - 请求行与头部必须以 `CRLF` 结尾；拒绝裸 `\r`/裸 `LF`。头部名按 RFC `tchar` 校验，冒号前不得有空白（`Content-Length : 10` 返回 400）；头部值只允许可见字符与制表符。
 - HTTP/1.1 必须带且仅带一个 `Host`；`Host` 重复（即使同值）或缺失返回 400。
-- 仅对单值敏感头（`content-length`、`host`、`x-verifier-now`、`authorization`）拒绝冲突重复；`Via`、`X-Forwarded-For`、`Forwarded`、`Accept`、`Cache-Control` 等可合法重复（保留首个值），兼容多跳代理。
+- 仅对单值敏感头（`content-length`、`host`、`x-verifier-now`、`authorization`、`content-type`）拒绝冲突重复；`Via`、`X-Forwarded-For`、`Forwarded`、`Accept`、`Cache-Control` 等可合法重复（保留首个值），兼容多跳代理。
 - `Content-Length` 与 `X-Verifier-Now` 仅接受非空纯 ASCII 数字（拒绝 `+10`、负数、空格、非数字）；`Transfer-Encoding: chunked` 不支持，返回 400。
 - 支持 `Expect: 100-continue`：校验头部与长度后先写 `HTTP/1.1 100 Continue`，再读取请求体（`curl` 发送较大请求时不卡顿）。
 - 方法名大小写敏感（`get` 返回 405）；不支持 keep-alive，响应后关闭连接。
