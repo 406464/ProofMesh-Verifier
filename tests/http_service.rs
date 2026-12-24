@@ -192,10 +192,15 @@ fn post_as(addr: SocketAddr, token: &str, path: &str, body: &Value) -> (u16, Val
 }
 
 fn post_at(addr: SocketAddr, path: &str, body: &Value, now: u64) -> (u16, Value) {
+    post_as_at(addr, TOKEN, path, body, now)
+}
+
+fn post_as_at(addr: SocketAddr, token: &str, path: &str, body: &Value, now: u64) -> (u16, Value) {
     let bytes = serde_json::to_vec(body).expect("serialize body");
     let now = now.to_string();
-    call(
+    call_as(
         addr,
+        Some(token),
         "POST",
         path,
         Some(&bytes),
@@ -915,6 +920,128 @@ fn http_requeues_expired_leases_and_retries_infra_faults() {
     let (status, rollback) = post_at(addr, "/v1/reap", &json!({}), 140);
     assert_eq!(status, 409);
     assert_eq!(rollback["code"], "clock_rollback");
+
+    server.shutdown();
+    assert_no_leftover_temps(&dir.path);
+}
+
+#[test]
+fn http_stale_lease_epoch_attempt_and_non_not_run_outcomes_are_fenced() {
+    let dir = TempDir::new("lease-fencing-dims");
+    let config = ServerConfig {
+        max_attempts: Some(3),
+        clock: ClockMode::Logical { start: 0 },
+        allow_client_clock: true,
+        trusted_executor: Some("w1".into()),
+        tokens: all_tokens(),
+        ..ServerConfig::default()
+    };
+    let (addr, server) = start(&dir.path, config);
+    let request = request_json("job-fence-dims", "lean4:l1");
+    let (status, enqueued) = post_at(addr, "/v1/jobs", &request, 100);
+    assert_eq!(status, 200, "{enqueued:?}");
+    assert_eq!(enqueued["status"], "enqueued");
+
+    let claim_body = json!({"worker_id": "w1", "ttl": 10, "capabilities": ["lean4:l1"]});
+    let (status, claimed1) = post_at(addr, "/v1/claims", &claim_body, 100);
+    assert_eq!(status, 200, "{claimed1:?}");
+    assert_eq!(claimed1["status"], "claimed");
+    let lease1 = claimed1["lease"].clone();
+    assert_eq!(lease1["epoch"], 1);
+    assert_eq!(lease1["attempt"], 1);
+    assert_eq!(lease1["expires_at"], 110);
+
+    // Let lease1 expire naturally so lease2 is claimed by the SAME worker w1.
+    let (status, reaped) = post_at(addr, "/v1/reap", &json!({}), 115);
+    assert_eq!(status, 200, "{reaped:?}");
+    assert_eq!(reaped["requeued"], json!(["job-fence-dims"]));
+
+    let (status, claimed2) = post_at(addr, "/v1/claims", &claim_body, 120);
+    assert_eq!(status, 200, "{claimed2:?}");
+    let lease2 = claimed2["lease"].clone();
+    assert_eq!(lease2["worker_id"], "w1");
+    assert_eq!(lease2["epoch"], 2);
+    assert_eq!(lease2["attempt"], 2);
+    assert_eq!(lease2["expires_at"], 130);
+    assert_ne!(lease2["lease_id"], lease1["lease_id"]);
+
+    let lease_id1 = lease1["lease_id"].as_str().unwrap();
+    let lease_id2 = lease2["lease_id"].as_str().unwrap();
+
+    // 1. Old lease_id renew from the same worker is fenced without touching lease2.
+    let (status, stale_renew) = post_at(
+        addr,
+        "/v1/leases/renew",
+        &json!({"request_id": "job-fence-dims", "lease_id": lease_id1, "worker_id": "w1", "ttl": 500}),
+        120,
+    );
+    assert_eq!(status, 409);
+    assert_eq!(stale_renew["code"], "stale_lease");
+
+    // 2. Old lease complete with non-not_run outcomes: infra_fault and passed.
+    let mut old_infra = receipt_for(&request, &lease1, "infra_fault", false);
+    old_infra["failure_class"] = json!("environment");
+    old_infra["detail"] = json!("late stale infra fault");
+    let (status, rejected) = post_at(addr, "/v1/receipts", &old_infra, 120);
+    assert_eq!(status, 409, "{rejected:?}");
+    assert_eq!(rejected["code"], "stale_lease");
+
+    let old_passed = receipt_for(&request, &lease1, "passed", true);
+    let (status, rejected) = post_at(addr, "/v1/receipts", &old_passed, 120);
+    assert_eq!(status, 409, "{rejected:?}");
+    assert_eq!(rejected["code"], "stale_lease");
+
+    // 3. SAME lease_id as active lease2, but tampered epoch or attempt fields.
+    for (field, bad_value, outcome) in [
+        ("epoch", json!(1), "infra_fault"),
+        ("attempt", json!(1), "infra_fault"),
+        ("epoch", json!(99), "passed"),
+        ("attempt", json!(1), "passed"),
+    ] {
+        let mut tampered = receipt_for(&request, &lease2, outcome, outcome == "passed");
+        tampered[field] = bad_value.clone();
+        if outcome == "infra_fault" {
+            tampered["failure_class"] = json!("resource_limit");
+        }
+        let (status, rejected) = post_at(addr, "/v1/receipts", &tampered, 121);
+        assert_eq!(
+            status, 409,
+            "same lease_id tampered {field}={bad_value} outcome={outcome} must be 409: {rejected:?}"
+        );
+        assert_eq!(rejected["code"], "stale_lease");
+    }
+
+    // 4. All rejected writes must leave lease2, job state and attempt_history untouched.
+    let (status, active) = get(addr, "/v1/jobs/job-fence-dims");
+    assert_eq!(status, 200);
+    assert_eq!(active["state"], "leased");
+    assert_eq!(active["active_lease"], lease2);
+    assert_eq!(active["attempts"], 2);
+    assert_eq!(active["receipt"], Value::Null);
+    let history = active["attempt_history"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["lease_id"], lease_id1);
+    assert_eq!(history[0]["outcome"], "infra_fault");
+
+    // 5. New lease2 still completes normally with `passed` and stores that receipt.
+    let fresh_passed = receipt_for(&request, &lease2, "passed", true);
+    let (status, completed) = post_at(addr, "/v1/receipts", &fresh_passed, 122);
+    assert_eq!(status, 200, "{completed:?}");
+    assert_eq!(completed["status"], "completed");
+    assert_eq!(completed["receipt"]["outcome"], "passed");
+    assert_eq!(completed["receipt"]["lease_id"], lease_id2);
+    assert_eq!(completed["receipt"]["attempt"], 2);
+    assert_eq!(completed["receipt"]["epoch"], 2);
+
+    let (status, view) = get(addr, "/v1/jobs/job-fence-dims");
+    assert_eq!(status, 200);
+    assert_eq!(view["state"], "completed");
+    assert_eq!(view["active_lease"], Value::Null);
+    assert_eq!(view["receipt"]["lease_id"], lease_id2);
+    assert_eq!(view["receipt"]["outcome"], "passed");
+    assert_eq!(view["attempt_history"].as_array().unwrap().len(), 2);
+    assert_eq!(view["attempt_history"][1]["lease_id"], lease_id2);
+    assert_eq!(view["attempt_history"][1]["outcome"], "passed");
 
     server.shutdown();
     assert_no_leftover_temps(&dir.path);
