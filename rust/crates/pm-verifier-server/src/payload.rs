@@ -37,6 +37,9 @@ pub struct LeanPayload {
     pub signatures: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_imports: Option<BTreeSet<String>>,
+    /// Exact modules the trusted L1 executor must have installed.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub required_modules: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_module: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -96,6 +99,16 @@ impl LeanPayload {
         }) {
             return Err("invalid allowed_imports");
         }
+        if (!self.required_modules.is_empty() && self.request.capability != "lean4:l1")
+            || !pm_verifier_contract::lean::valid_required_modules(&self.required_modules)
+            || (!self.required_modules.is_empty()
+                && self
+                    .allowed_imports
+                    .as_ref()
+                    .is_none_or(|imports| !self.required_modules.is_subset(imports)))
+        {
+            return Err("invalid required_modules");
+        }
         Ok(())
     }
 
@@ -136,6 +149,26 @@ impl PayloadStore {
             ));
         }
         atomic_write_bytes(&self.payload_path(&payload.request.request_id), &bytes)
+    }
+
+    /// Check the sidecar against the durable scheduling record. Missing
+    /// sidecars are accepted only for legacy requests without requirements.
+    pub fn load_for_job(
+        &self,
+        job: &pm_verifier_contract::queue::JobRecord,
+    ) -> Result<Option<LeanPayload>, QueueError> {
+        let payload = self.load(&job.request)?;
+        if payload
+            .as_ref()
+            .map(|p| &p.required_modules)
+            .is_some_and(|m| m != &job.required_modules)
+            || (payload.is_none() && !job.required_modules.is_empty())
+        {
+            return Err(QueueError::CorruptState(
+                "missing or mismatched required_modules sidecar".into(),
+            ));
+        }
+        Ok(payload)
     }
 
     pub fn load(&self, expected: &Request) -> Result<Option<LeanPayload>, QueueError> {
@@ -288,6 +321,7 @@ mod tests {
             source: source.into(),
             signatures: vec!["theorem goal : True".into()],
             allowed_imports: Some(BTreeSet::from(["Init".into(), "Mathlib".into()])),
+            required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
             submitter_member_id: None,
