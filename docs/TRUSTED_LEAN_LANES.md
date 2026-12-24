@@ -52,6 +52,26 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 
 灰度按项目逐档打开。异常时先停止 Host 对该档的派发，排空或冻结该队列，保留状态、载荷目录和用于核对旧回执的密钥。恢复时沿用原环境和请求 ID，重查 `status` 后继续。任何离线、超时或工具不可用的结果都不能替代通过回执。
 
+## 租约、重排与终态
+
+- 租约 TTL 由服务端 `PM_VERIFY_LEASE_TTL_SECS` 设置，默认 120 秒，范围 5–3600。Worker 按 TTL 的三分之一自动续租（封顶 40 秒；`PM_VERIFY_RENEW_SECS` 可显式设为 1–60 秒），长任务不用靠调大 TTL。
+- 尝试上限是队列的 `max_attempts`：默认 3，上限 32。受信服务目前不提供环境变量改它。每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）算一次尝试：未到上限返回 `requeued` 并把任务放回 `queued`；到上限的那一次按终态 `completed` 保存回执，不再重排。
+- 租约过期由下一次 `claim` 或 `reap` 回收：记一条 `infra_fault` / `timeout`（`detail=lease_expired`）的尝试历史；未到上限回 `queued`，到上限进 `exhausted`。
+- 终态：`passed`、`failed`（`proof_rejected`）、`not_run` 与到上限的 `infra_fault` 回执都是 `completed`；`exhausted` 只由租约过期到上限产生，没有回执，不等于证明失败。
+- 草稿池（`lean4:l1-draft`）不走这套重排：它在 `pm-verifier-server` 的内存队列里，30 分钟 TTL，不写 `queue.json`、不签名。
+
+## 与 Host 的分工
+
+- **Host**：项目、交付与派发状态的权威（主库状态由 Host 维护）；决定哪些 Worker 可接单（`PM_VERIFY_WORKER_ID` 固定单节点，或用 `*` 接收多节点、`PM_VERIFY_REQUIRED_MODULES`）；验收签名回执并回写结果。
+- **`pm-verifier-server`**：队列、租约、重排与终态、签名回执（`PM_VERIFY_RECEIPT_KEY` / `PM_VERIFY_RECEIPT_KEY_ID`）、防自验证（`PM_VERIFY_ALLOW_SELF_VERIFY=0`）、负向金丝雀隔离；带 `PM_VERIFY_HOST_URL` 时同步向 Host 核验 Worker 的 PAT（`GET /api/health`）并上报隔离（`POST /internal/verifiers/quarantine`）。
+- **`pm-worker`**：领取、执行、续租、上报回执与资源/健康信息；不持有 Host 或 PM 数据库凭据，也不写 Host 状态。
+
+## 资源配置（#35 / #36 之后）
+
+- 不再给 Lean 设固定的 16 GiB `RLIMIT_AS`：沿用进程已有地址空间限制，实际内存由 Lean 的 `-M` 堆上限和容器 cgroup 限制约束。
+- 默认超时 180 秒（`PM_VERIFY_LEAN_TIMEOUT_SECS`，1–600）。普通任务默认堆 1024 MiB；导入可能涉及 Mathlib 时默认至少 8192 MiB，显式设置更小会被拒绝。`PM_VERIFY_LEAN_MEMORY_MB` 允许 256–32768。
+- 线程默认按 CPU 配额向上取整、封顶 16；显式 `PM_VERIFY_LEAN_THREADS` 允许 1–64，但不能超过可分配线程数。资源准入与压力暂停细节见 [RESOURCE_BUDGET.md](RESOURCE_BUDGET.md)。
+
 ## 可信 L1 的项目依赖
 
 此配置只用于通过 `/v1/enqueue-lean` 发送源码的 `lean4:l1` 终审。先升级 Server，再升级有对应项目基线的 Worker，最后在 Host 启用要求。不要把同名但不同版本的项目放到同一个环境 ID 下。
