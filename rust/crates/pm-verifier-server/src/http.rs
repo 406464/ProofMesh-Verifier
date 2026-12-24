@@ -811,7 +811,9 @@ async fn capacity(
     w.capacity_available_slots = report.available_slots;
     w.capacity_reason = Some(report.reason);
     w.capacity_expires_at = t.saturating_add(RESOURCE_CAPACITY_TTL_SECS);
+    let notify = Arc::clone(&w.capacity_notify);
     drop(reg);
+    notify.notify_waiters();
     Ok(Json(
         json!({"protocol":1,"resource_decline":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
     ))
@@ -874,7 +876,7 @@ async fn claim_inner(
 
     // A report authorizes one long poll, including all its wake-ups. A new
     // report fences an older poll, without holding a registry lock over I/O.
-    let generation = if resource_mode {
+    let capacity_poll = if resource_mode {
         let mut registry = cfg.registry.lock().unwrap();
         let w = registry
             .workers
@@ -885,27 +887,42 @@ async fn claim_inner(
             return Ok(Json(Value::Null));
         }
         w.capacity_claimed = true;
-        Some(w.capacity_generation)
+        Some((w.capacity_generation, Arc::clone(&w.capacity_notify)))
     } else {
         None
     };
     let wait_secs = parse_wait_secs(&headers);
     let supports_allow_sorry = worker_supports_allow_sorry(&headers, &identity);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let unused_notify = Notify::new();
 
     loop {
         if cfg.shutting_down.load(Ordering::Acquire) {
             return Ok(Json(Value::Null));
         }
-        let resource_config = if let Some(generation) = generation {
+        // Arm before inspecting generation or checking queues so a concurrent
+        // POST /v1/capacity update for this worker can never lose its wakeup.
+        let capacity_notified = capacity_poll
+            .as_ref()
+            .map(|(_, notify)| notify.as_ref())
+            .unwrap_or(&unused_notify)
+            .notified();
+        tokio::pin!(capacity_notified);
+        if capacity_poll.is_some() {
+            capacity_notified.as_mut().enable();
+        }
+        let resource_config = if let Some((generation, _)) = capacity_poll.as_ref() {
+            let generation = *generation;
             let reg = cfg.registry.lock().unwrap();
             let w = reg
                 .workers
                 .get(&identity.worker_id)
-                .filter(|w| w.capacity_expires_at > now() && w.capacity_available_slots > 0)
                 .ok_or_else(|| ApiError::new(Code::CONFLICT, "capacity_required"))?;
             if generation != w.capacity_generation {
                 return Ok(Json(Value::Null));
+            }
+            if w.capacity_expires_at <= now() || w.capacity_available_slots == 0 {
+                return Err(ApiError::new(Code::CONFLICT, "capacity_required"));
             }
             Some((
                 w.capacity_config_id
@@ -948,6 +965,7 @@ async fn claim_inner(
             }
             _ = trusted_notified, if identity.trusted => {}
             _ = draft_notified, if cfg.supports_draft_queue() => {}
+            _ = &mut capacity_notified, if capacity_poll.is_some() => {}
         }
     }
 }
