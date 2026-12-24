@@ -29,10 +29,8 @@ PM_VERIFIER_AUTH_TOKEN='<至少 16 位随机令牌>' cargo run --locked --quiet 
 
 ## 共用的队列与回执规则
 
-- **尝试上限**：离线 `serve` 用 `--max-attempts` 设置，默认 3、范围 1–32；受信队列用同一个默认值（`QueueStore` 的 `max_attempts`，目前没有环境变量可改）。每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）算一次尝试。
-- **InfraFault 重排**：`attempts < max_attempts` 时清掉租约回到 `queued` 等下一次；到上限的那一次按终态 `completed` 保存这份回执，不再重排。
-- **租约超时**：受信服务由 `PM_VERIFY_LEASE_TTL_SECS` 设置，默认 120 秒，范围 5–3600；Worker 按 TTL 的约 1/3 自动续租（封顶 40 秒；`PM_VERIFY_RENEW_SECS` 可在 1–60 秒里显式指定）。离线 `serve` 的 TTL 是每次 `claim` / `renew` 请求里的 `ttl` 字段。租约过期在下次 `claim` 或 `reap` 时回收：记一条 `infra_fault` / `timeout`（`detail=lease_expired`）的尝试历史；未到上限回 `queued`，到上限进 `exhausted`。
+- **重排**：每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）算一次尝试，`attempts < max_attempts` 时清掉租约回到 `queued`；到上限的那一次按终态 `completed` 保存这份回执，不再重排。租约过期在下次 `claim` 或 `reap` 时回收，未到上限回 `queued`，到上限进 `exhausted`。
 - **终态边界**：`passed`、`failed`（`proof_rejected`）、`not_run` 和到上限的 `infra_fault` 回执都是终态 `completed`；只有租约过期到上限是 `exhausted`，它没有回执，不等于证明失败。同一回执重放返回 `replayed`；同请求换回执报 `receipt_conflict`；旧租约/旧 epoch 报 `stale_lease`。
-- **草稿不参与这套状态机**：`lean4:l1-draft` 只在内存里，30 分钟 TTL，不写 `queue.json`、不签名。
+- **参数与草稿例外**：TTL、续租、尝试上限及离线 `serve` 的 `--max-attempts` 等完整参数见 [docs/TRUSTED_LEAN_LANES.md](docs/TRUSTED_LEAN_LANES.md#租约重排与终态)。草稿池（`lean4:l1-draft`）不走持久队列的 `exhausted`：它在 `pm-verifier-server` 的内存队列里（30 分钟 TTL，不写 `queue.json`、不签名），第三次尝试时租约过期会产生未签名的 `completed` / `infra_fault` / `timeout`，排障时应按 `completed` / `infra_fault` 查找。
 
 参见 [docs/PARITY.md](docs/PARITY.md)、[docs/QUEUE_BRIDGE.md](docs/QUEUE_BRIDGE.md)、[docs/CUTOVER_AND_SWITCHOVER.md](docs/CUTOVER_AND_SWITCHOVER.md)、[主仓架构提案](https://github.com/ProofMesh-org/ProofMesh/issues/885) 与 [本仓 #1](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/1) / [#3](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/3) / [#9](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/9)。开发变更请基于 `dev`，稳定基线保留在 `main`。

@@ -55,15 +55,15 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 ## 租约、重排与终态
 
 - 租约 TTL 由服务端 `PM_VERIFY_LEASE_TTL_SECS` 设置，默认 120 秒，范围 5–3600。Worker 按 TTL 的三分之一自动续租（封顶 40 秒；`PM_VERIFY_RENEW_SECS` 可显式设为 1–60 秒），长任务不用靠调大 TTL。
-- 尝试上限是队列的 `max_attempts`：默认 3，上限 32。受信服务目前不提供环境变量改它。每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）算一次尝试：未到上限返回 `requeued` 并把任务放回 `queued`；到上限的那一次按终态 `completed` 保存回执，不再重排。
-- 租约过期由下一次 `claim` 或 `reap` 回收：记一条 `infra_fault` / `timeout`（`detail=lease_expired`）的尝试历史；未到上限回 `queued`，到上限进 `exhausted`。
+- 尝试上限是队列的 `max_attempts`：默认 3，上限 32。受信服务目前不提供环境变量改它；离线 `serve` 用 `--max-attempts` 设置（默认 3、范围 1–32）。每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）算一次尝试：未到上限返回 `requeued` 并把任务放回 `queued`；到上限的那一次按终态 `completed` 保存回执，不再重排。
+- 租约过期由下一次 `claim` 或 `reap` 回收：记一条 `infra_fault` / `timeout`（`detail=lease_expired`）的尝试历史；未到上限回 `queued`，到上限进 `exhausted`。离线 `serve` 的 TTL 是每次 `claim` / `renew` 请求里的 `ttl` 字段。
 - 终态：`passed`、`failed`（`proof_rejected`）、`not_run` 与到上限的 `infra_fault` 回执都是 `completed`；`exhausted` 只由租约过期到上限产生，没有回执，不等于证明失败。
-- 草稿池（`lean4:l1-draft`）不走这套重排：它在 `pm-verifier-server` 的内存队列里，30 分钟 TTL，不写 `queue.json`、不签名。
+- 草稿池（`lean4:l1-draft`）不走这套重排：它在 `pm-verifier-server` 的内存队列里，30 分钟 TTL，不写 `queue.json`、不签名，尝试上限固定为 3。第 3 次 `InfraFault` 回执按未签名的 `completed` 保存（`outcome=infra_fault`），第 3 次租约过期同样进入未签名的 `completed` / `infra_fault` / `timeout`，不会出现持久队列的 `exhausted`；排障时不能按 `exhausted` 查找。
 
 ## 与 Host 的分工
 
-- **Host**：项目、交付与派发状态的权威（主库状态由 Host 维护）；决定哪些 Worker 可接单（`PM_VERIFY_WORKER_ID` 固定单节点，或用 `*` 接收多节点、`PM_VERIFY_REQUIRED_MODULES`）；验收签名回执并回写结果。
-- **`pm-verifier-server`**：队列、租约、重排与终态、签名回执（`PM_VERIFY_RECEIPT_KEY` / `PM_VERIFY_RECEIPT_KEY_ID`）、防自验证（`PM_VERIFY_ALLOW_SELF_VERIFY=0`）、负向金丝雀隔离；带 `PM_VERIFY_HOST_URL` 时同步向 Host 核验 Worker 的 PAT（`GET /api/health`）并上报隔离（`POST /internal/verifiers/quarantine`）。
+- **Host**：项目、交付与派发状态的权威（主库状态由 Host 维护）；决定哪些 Worker 可接单（`PM_VERIFY_WORKER_ID` 固定单节点，或用 `*` 接收多节点、`PM_VERIFY_REQUIRED_MODULES`；`*` 只适用于 `lean4:l1` / `lean4:l1-glue` 池，专用档位队列仍绑定具体 Worker）；验收签名回执并回写结果。
+- **`pm-verifier-server`**：队列、租约、重排与终态、签名回执（`PM_VERIFY_RECEIPT_KEY` / `PM_VERIFY_RECEIPT_KEY_ID`）、防自验证（`PM_VERIFY_ALLOW_SELF_VERIFY=0`）、负向金丝雀隔离；配置 `PM_VERIFY_HOST_URL` 时向 Host 核验 Worker 的 PAT（`GET /api/health`）；只有同时配置 `PM_VERIFY_HOST_CALLBACK_TOKEN` 才会异步回调 `POST /internal/verifiers/quarantine` 上报隔离，仅设 URL 时隔离记录可能只留在 Verifier 本地。
 - **`pm-worker`**：领取、执行、续租、上报回执与资源/健康信息；不持有 Host 或 PM 数据库凭据，也不写 Host 状态。
 
 ## 资源配置（#35 / #36 之后）
