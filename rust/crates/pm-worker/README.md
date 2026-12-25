@@ -1,6 +1,6 @@
 # Rust Worker protocol library and standalone CLI
 
-For Linux `--personal`, opt-in `--shared-drafts`, native bundle selection, the isolated node image and rollback, see the [personal Worker guide](../../../docs/RUST_PERSONAL_WORKER.md).
+For unified service deployment, Resource Protocol v1, and bounded drain, see [deploy/README.md](../../../deploy/README.md) and [docs/TRUSTED_LEAN_LANES.md](../../../docs/TRUSTED_LEAN_LANES.md). For resource admission and Personal-mode budget sizing, see [docs/RESOURCE_BUDGET.md](../../../docs/RESOURCE_BUDGET.md). Host-side Personal registration and rollout guides live in the `ProofMesh` monorepo.
 
 ### PAT service display names
 
@@ -16,13 +16,13 @@ The default registration is personal. `Personal::shared_drafts` requires the pin
 
 A lease belongs to one job and epoch. Call `renew` before its deadline. Stop execution on lease loss. A transport error during completion leaves the lease `Unconfirmed`. Reconcile against the authoritative Host before taking further action. Enable the completion journal below for restart protection. This client does not implement team admission tokens, compiler isolation, certificate queues or automatic installation.
 
-Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker` for protocol tests. With `PROOFMESH_REQUIRE_PG_TEST=1` and `PROOFMESH_DATABASE_URL` set to a disposable PostgreSQL 16 database, run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-host rust_worker_http_roundtrip` for an isolated loopback Host and database. The fixture supplies a synthetic self-check and a negative result, checks both job rows directly and on Linux verifies that the Host persisted the locally sampled hardware.
+Run `cargo test --locked -p pm-worker` from the repository root for protocol tests. In the `ProofMesh` monorepo, with `PROOFMESH_REQUIRE_PG_TEST=1` and `PROOFMESH_DATABASE_URL` set to a disposable PostgreSQL 16 database, run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-host rust_worker_http_roundtrip` for an isolated loopback Host and database. The fixture supplies a synthetic self-check and a negative result, checks both job rows directly and on Linux verifies that the Host persisted the locally sampled hardware.
 
 The HTTP client samples host and cgroup headroom before each heartbeat and personal claim, at most once per second per registration. Below 3 GiB it stops new claims while allowing existing leases to renew and report results. Recovery needs three consecutive samples at or above 3.5 GiB and a fresh healthy heartbeat. Missing readings do not recover a paused Worker. A v1 memory controller wins on hybrid hosts. On v2 only inactive file pages count as reclaimable, bounded by current usage. The smallest applicable parent or host headroom wins.
 
 On Linux, `Host::heartbeat` attaches `capabilities.hardware` before splitting inventory pages. Each registration caches the last valid sample for 60 seconds using a monotonic clock. `collected_at` uses Unix seconds. The Host allowlist also runs before transmission. The inventory includes CPU topology, kernel, host memory, root filesystem usage, and cgroup v2 limits and throttling. On cgroup v1 the container measurements are unknown. Missing procfs readings can yield zero total or unknown available memory. Hardware inventory never determines claim eligibility. Other platforms retain the caller's payload.
 
-The Python Worker still ships. Run the Rust replacements for the retired Python cases on Linux with `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker hardware`.
+Run the Rust replacements for the retired Python hardware cases on Linux with `cargo test --locked -p pm-worker hardware`.
 
 | Historical Python case | Rust case | Expected result |
 | --- | --- | --- |
@@ -32,7 +32,7 @@ The Python Worker still ships. Run the Rust replacements for the retired Python 
 
 The Host stores hardware and its collection time together. For a continuing Worker ID an older or equal timestamp cannot replace the stored sample. The rest of the heartbeat still updates. An accepted self-check instance change with a valid sample starts a new clock baseline. Absent or malformed hardware preserves the previous pair. A retired instance cannot update it.
 
-For the Linux container check, build the `pm-worker` library test executable using `cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker --lib --no-run --message-format=json` and copy the reported executable into a compatible test image as `worker-test`. With a cgroup v2 limit of 512 MiB (`mem_limit: 512m`), run `worker-test --ignored --exact hardware::tests::reports_container_limit_separately_from_host_memory`. It verifies the host total against procfs and the container limit against 536870912 bytes. The default suite uses synthetic mount fixtures.
+For the Linux container check, build the `pm-worker` library test executable using `cargo test --locked -p pm-worker --lib --no-run --message-format=json` and copy the reported executable into a compatible test image as `worker-test`. With a cgroup v2 limit of 512 MiB (`mem_limit: 512m`), run `worker-test --ignored --exact hardware::tests::reports_container_limit_separately_from_host_memory`. It verifies the host total against procfs and the container limit against 536870912 bytes. The default suite uses synthetic mount fixtures.
 
 `Host::supervise` runs a trusted local operation under an accepted lease. Pass the supplied cancellation flag through to `pm_executor::run`, `run_cache_build` or `run_trusted_probe`. The supervisor renews at one third of the initial remaining duration. An independent watchdog signals cancellation at the monotonic deadline or on local shutdown, including while the renewal call is blocked. A conflict or lost lease discards the result and prevents completion. Temporary transport errors leave the deadline unchanged. The caller waits for in-flight HTTP and the cooperative operation to return. This API neither submits a result nor admits arbitrary job source for execution.
 
@@ -44,22 +44,15 @@ Only a 200 JSON reply with `ok: true`, followed by a successful durable update, 
 
 The current Host has no verifier-authorized readback of a specific attempt's completion digest. The public verification-job endpoint is member-facing, and `409` does not establish delivery. A crash after reservation but before the write reaches the network therefore also remains `Unconfirmed`. This journal prevents ambiguous replay; it cannot prove the Host committed an unacknowledged POST. No job payload is retained for re-execution. These guarantees cover personal verification completions; the personal daemon checks for pending completions at startup and before claiming.
 
-`cargo test --locked --manifest-path rust/Cargo.toml -p pm-worker recovery_tests` runs with synthetic jobs and a loopback receiver. One test terminates the Worker subprocess after the receiver reads the whole POST but before it returns an acknowledgment. Additional cases race senders and inject a failed confirmation write.
+`cargo test --locked -p pm-worker recovery_tests` runs with synthetic jobs and a loopback receiver. One test terminates the Worker subprocess after the receiver reads the whole POST but before it returns an acknowledgment. Additional cases race senders and inject a failed confirmation write.
 
 ## Standalone compatibility probe
 
-Build with `cargo build --locked --manifest-path rust/Cargo.toml -p pm-worker --bin pm-worker`. `pm-worker --version` prints the package version (0.1.0 on this branch). To probe a controlled fixture Host, set `PROOFMESH_TOKEN` to its disposable device credential and run `pm-worker --probe-host --url http://127.0.0.1:8000 --worker-id fixture-probe`. Use a dedicated fixture Worker ID: this registers a heartbeat and can acquire a lease. The probe accepts literal loopback endpoints and uses the same transport configuration as the library, including its redirect and retry policy.
+Build from the repository root with `cargo build --locked -p pm-worker --bin pm-worker`. `pm-worker --version` prints the workspace package version (`4.2.0`). To probe a controlled fixture Host, set `PROOFMESH_TOKEN` to its disposable device credential and run `pm-worker --probe-host --url http://127.0.0.1:8000 --worker-id fixture-probe`. Use a dedicated fixture Worker ID: this registers a heartbeat and can acquire a lease. The probe accepts literal loopback endpoints and uses the same transport configuration as the library, including its redirect and retry policy.
 
 Like the Python probe, it emits one `host_compatibility` JSON report for heartbeat, admission policy read, and personal zero-wait claim. Exit status is 0 when all three answer successfully, 1 for a failed probe, and 2 for invalid arguments or configuration. A retired heartbeat suppresses the claim. The Rust diagnostic advertises only the basic personal L1/SHORT lane and submits no self-check attestation. A returned job is reported by ID and left for the Host to reclaim; it is never compiled, renewed, or completed. Error reports include HTTP status but omit arbitrary Host error bodies. A green probe checks protocol reachability, not verification readiness or admission.
 
-## 资源准入
+## 资源准入与优雅排空
 
-见[预算配置与 Personal 兼容性](../../../docs/RESOURCE_BUDGET.md)及[原生协议、升级顺序和退出码](../../../deploy/README.md#resource-protocol-v1)。
-
-## 优雅排空（Bounded Drain）
-
-`--service` / `--service-once` 支持通过 `--drain-timeout-secs SECS` 或环境变量 `PM_VERIFY_DRAIN_TIMEOUT_SECS` 配置有界排空超时（默认 `750` 秒，允许范围 `[0, 3600]`，设为 `0` 时收到首个 `SIGTERM` 即立即强制取消）：
-
-- 第 1 次 `SIGTERM` 进入有界排空：停止新认领；若正在等待 `/v1/resource-claim` 长轮询，会尽力发送 `POST /v1/capacity {available_slots: 0, reason: "draining"}` 立即唤醒服务端并等待响应，若竞态获得未启动的租约则通过 `POST /v1/decline {reason: "temporary"}` 退回；若已有活跃任务则保持 `/v1/renew` 心跳并等待其正常完成与提交回执。
-- 第 2 次 `SIGTERM`、`SIGINT` 或达到排空超时后升级为强制取消：置位取消标志、终止并回收子进程组、释放本地资源预留，并且绝不提交虚假的 `InfraFault` 回执。
-- `POST /v1/complete` 期间保持 `10s` 独立超时续约客户端活跃以保护短 TTL 租约；一旦 `complete` 返回 `2xx` 即以 `complete` 结果为准（忽略并发/迟到的 `renew 409`）。
+- 资源预算与 Personal 模式兼容性见 [docs/RESOURCE_BUDGET.md](../../../docs/RESOURCE_BUDGET.md)。
+- Resource Protocol v1、升级顺序、退出码及 `--drain-timeout-secs` / `PM_VERIFY_DRAIN_TIMEOUT_SECS`（默认 `750` 秒，范围 `[0, 3600]`）的完整排空与长轮询唤醒流程见 [deploy/README.md](../../../deploy/README.md#bounded-drain--long-poll-wakeup)。
