@@ -28,7 +28,7 @@ use pm_verifier_contract::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     io::{Read, Write},
     net::SocketAddr,
     path::Path,
@@ -272,7 +272,7 @@ async fn send_req(
     extra_headers: &[(&str, &str)],
     body: Option<Value>,
 ) -> (Code, axum::http::HeaderMap, Value) {
-    let mut builder = Request::builder().method(method).uri(uri);
+    let mut builder = Request::builder().method(method.clone()).uri(uri);
     if let Some(tok) = token {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
@@ -286,10 +286,26 @@ async fn send_req(
             .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     };
-    let resp = router.clone().oneshot(req).await.unwrap();
+    // Long-poll tests assert sub-2s wakeups and wrap the task in a 2s outer timeout,
+    // so bound the inner long-poll wait slightly below that; non-long-poll requests
+    // get a 10s ceiling so regressions fail instead of hanging the test process.
+    let is_long_poll = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("x-pm-wait-secs"));
+    let req_limit = Duration::from_secs(if is_long_poll { 2 } else { 10 });
+    let resp = timeout(req_limit, router.clone().oneshot(req))
+        .await
+        .unwrap_or_else(|_| panic!("HTTP request timed out after {req_limit:?}: {method} {uri}"))
+        .unwrap_or_else(|err| panic!("router oneshot failed for {method} {uri}: {err}"));
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = to_bytes(resp.into_body(), 1_048_576).await.unwrap();
+    let bytes = timeout(
+        Duration::from_secs(10),
+        to_bytes(resp.into_body(), 1_048_576),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("HTTP body read timed out after 10s: {method} {uri}"))
+    .expect("read HTTP response body");
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, headers, json)
 }
@@ -1213,17 +1229,6 @@ async fn t7_t8_compat_draft_plan_and_queue_prune_completed() {
     assert!(q.jobs.contains_key("prune-4"));
     assert!(q.jobs.contains_key("prune-5"));
     q.validate_invariants().unwrap();
-    let _ = BTreeSet::<String>::new();
-    let _ = LeanPayload {
-        request: q.jobs["prune-4"].request.clone(),
-        source: String::new(),
-        signatures: vec![],
-        allowed_imports: Some(BTreeSet::new()),
-        required_modules: Default::default(),
-        target_module: None,
-        allow_sorry: false,
-        submitter_member_id: None,
-    };
 }
 
 #[tokio::test]
@@ -1386,9 +1391,15 @@ async fn long_poll_claim_wakes_immediately_on_shutdown() {
         .body(Body::empty())
         .unwrap();
     let started = std::time::Instant::now();
-    let resp = router.oneshot(req).await.unwrap();
+    let resp = timeout(Duration::from_secs(2), router.oneshot(req))
+        .await
+        .expect("long-poll claim must wake within 2s on shutdown")
+        .unwrap();
     assert_eq!(resp.status(), Code::OK);
-    let bytes = to_bytes(resp.into_body(), 4096).await.unwrap();
+    let bytes = timeout(Duration::from_secs(2), to_bytes(resp.into_body(), 4096))
+        .await
+        .expect("long-poll response body must arrive within 2s")
+        .unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes).unwrap(),
         Value::Null

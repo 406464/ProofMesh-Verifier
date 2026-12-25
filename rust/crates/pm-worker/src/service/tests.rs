@@ -26,7 +26,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc, Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -118,9 +118,48 @@ fn resource_ack() -> serde_json::Value {
     json!({"protocol":1,"resource_decline":true,"ttl_secs":90})
 }
 
-fn next_work_request(listener: &TcpListener) -> (String, Vec<u8>, std::net::TcpStream) {
+const TEST_SERVER_ACCEPT_LIMIT: Duration = Duration::from_secs(10);
+const TEST_SERVER_JOIN_LIMIT: Duration = Duration::from_secs(15);
+
+fn accept_test_stream_until(listener: &TcpListener, deadline: Instant) -> std::net::TcpStream {
+    listener.set_nonblocking(true).unwrap();
     loop {
-        let (path, body, mut stream) = read_http_req(listener.accept().unwrap().0);
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for test HTTP connection"
+        );
+        match listener.accept() {
+            Ok((stream, _)) => {
+                listener.set_nonblocking(false).unwrap();
+                stream
+                    .set_nonblocking(false)
+                    .expect("accepted stream must be blocking");
+                return stream;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("test HTTP accept failed: {e}"),
+        }
+    }
+}
+
+fn join_test_server<T>(handle: thread::JoinHandle<T>) -> T {
+    let deadline = Instant::now() + TEST_SERVER_JOIN_LIMIT;
+    while !handle.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "test HTTP server thread failed to exit within {TEST_SERVER_JOIN_LIMIT:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    handle.join().expect("test HTTP server thread panicked")
+}
+
+fn next_work_request(listener: &TcpListener) -> (String, Vec<u8>, std::net::TcpStream) {
+    let deadline = Instant::now() + TEST_SERVER_ACCEPT_LIMIT;
+    loop {
+        let (path, body, mut stream) = read_http_req(accept_test_stream_until(listener, deadline));
         match path.as_str() {
             "/v1/capacity" => write_http_json(&mut stream, "200 OK", &resource_ack()),
             "/v1/start" => write_http_json(&mut stream, "200 OK", &json!({"status":"started"})),
@@ -237,8 +276,9 @@ fn display_name_is_sent_on_first_successful_pat_claim_only() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut values = Vec::new();
+        let deadline = Instant::now() + TEST_SERVER_ACCEPT_LIMIT;
         while values.len() < 2 {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept_test_stream_until(&listener, deadline);
             let (path, _, headers, mut stream) = read_http_req_headers(stream);
             if path == "/v1/capacity" {
                 assert!(!headers.contains_key("x-pm-display-name-hex"));
@@ -266,7 +306,7 @@ fn display_name_is_sent_on_first_successful_pat_claim_only() {
         );
     }
     assert_eq!(
-        server.join().unwrap(),
+        join_test_server(server),
         vec![Some("4164614c6f76656c616365".into()), None]
     );
 }
@@ -277,8 +317,9 @@ fn worker_version_header_is_sent_on_capacity_and_resource_claim() {
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
         let mut seen = Vec::new();
+        let deadline = Instant::now() + TEST_SERVER_ACCEPT_LIMIT;
         while seen.len() < 2 {
-            let (stream, _) = listener.accept().unwrap();
+            let stream = accept_test_stream_until(&listener, deadline);
             let (path, _, headers, mut stream) = read_http_req_headers(stream);
             seen.push((path.clone(), headers.get("x-pm-worker-version").cloned()));
             if path == "/v1/capacity" {
@@ -301,7 +342,7 @@ fn worker_version_header_is_sent_on_capacity_and_resource_claim() {
     );
     let expected = Some(env!("CARGO_PKG_VERSION").to_owned());
     assert_eq!(
-        server.join().unwrap(),
+        join_test_server(server),
         vec![
             ("/v1/capacity".into(), expected.clone()),
             ("/v1/resource-claim".into(), expected),
@@ -829,7 +870,7 @@ fn lease_renewer_renews_during_slow_runner_job() {
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     let outcome = tick(&client, &client, &cfg, &shutdown, false).unwrap();
     assert_eq!(outcome, TickOutcome::Processed);
-    let (renew_count, completed_outcome) = server.join().unwrap();
+    let (renew_count, completed_outcome) = join_test_server(server);
     assert!(renew_count >= 1, "expected at least one /v1/renew call");
     assert_eq!(completed_outcome, Some(Outcome::Passed));
     assert!(cfg.heartbeat_file.is_file());
@@ -918,7 +959,7 @@ fn daemon_survives_409_conflict_on_complete_and_continues_polling() {
     cfg.base = reqwest::Url::parse(&format!("http://{addr}/")).unwrap();
     let client = loopback_test_client(Duration::from_secs(5));
     run_loop(&client, &client, &cfg, &shutdown).unwrap();
-    let completes = server.join().unwrap();
+    let completes = join_test_server(server);
     assert_eq!(completes, vec!["stale-job-1", "good-job-2"]);
     assert!(cfg.heartbeat_file.is_file());
 }
@@ -1122,7 +1163,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         tick(&client, &client, &cfg, &shutdown, false),
         Err(ServiceError::LeaseLost)
     );
-    server.join().unwrap();
+    join_test_server(server);
 
     // Case 2: /v1/payload returns valid data-only payload -> worker merges LocalLeanConfig
     // and completes (InfraFault here since /nonexistent/lean isn't a real Lean binary).
@@ -1176,7 +1217,7 @@ fn tick_fetches_remote_lean_payload_when_local_plan_absent_and_handles_409() {
         tick(&client, &client, &cfg, &shutdown, false),
         Ok(TickOutcome::Processed)
     );
-    let (saw_payload, outcome) = server2.join().unwrap();
+    let (saw_payload, outcome) = join_test_server(server2);
     assert!(saw_payload);
     assert_eq!(outcome, Some(Outcome::InfraFault));
 }
@@ -1255,11 +1296,16 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let (hold_tx, hold_rx) = mpsc::channel();
+    let (claim_arrived_tx, claim_arrived_rx) = mpsc::channel();
     let server = thread::spawn(move || {
         {
-            let (_path, _body, _stream) = next_work_request(&listener);
-            // Hold the connection open without responding, simulating a 20s long poll.
-            thread::sleep(Duration::from_secs(3));
+            let (path, _body, _stream) = next_work_request(&listener);
+            assert_eq!(path, "/v1/resource-claim");
+            let _ = claim_arrived_tx.send(());
+            // Hold the connection open without responding until released by the
+            // test after run_loop returns (bounded hard cap, never drop JoinHandle).
+            let _ = hold_rx.recv_timeout(Duration::from_secs(5));
         }
     });
     let mut cfg = test_cfg(dir.path().to_path_buf(), None, None, None);
@@ -1269,18 +1315,31 @@ fn long_poll_claim_stops_promptly_when_stop_requested() {
     let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
     let stop_trigger = shutdown.clone();
     let stopper = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(120));
+        if claim_arrived_rx
+            .recv_timeout(Duration::from_secs(3))
+            .is_ok()
+        {
+            thread::sleep(Duration::from_millis(120));
+        }
         stop_trigger.request_force_stop();
     });
     let started = Instant::now();
-    assert_eq!(run_loop(&client, &client, &cfg, &shutdown), Ok(()));
+    let run_result = run_loop(&client, &client, &cfg, &shutdown);
+    let elapsed = started.elapsed();
+    // Release the fixture server explicitly and always join both threads so
+    // server-side panics are surfaced rather than swallowed by drop(server).
+    let _ = hold_tx.send(());
+    drop(hold_tx);
+    let server_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        join_test_server(server);
+    }));
+    join_test_server(stopper);
+    assert!(server_result.is_ok(), "long-poll fixture server panicked");
+    assert_eq!(run_result, Ok(()));
     assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "run_loop should exit promptly on stop during long-poll, took {:?}",
-        started.elapsed()
+        elapsed < Duration::from_secs(2),
+        "run_loop should exit promptly on stop during long-poll, took {elapsed:?}"
     );
-    stopper.join().unwrap();
-    drop(server);
 }
 
 #[test]
