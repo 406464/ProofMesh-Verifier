@@ -139,10 +139,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: prod-deploy
+    env:
+      PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
     concurrency:
       group: deploy-production-verifier-ssh
       cancel-in-progress: false
     steps:
+      - name: Require production origin
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlsplit
+
+          origin = os.environ.get("PROOFMESH_PRODUCTION_ORIGIN", "")
+          # The public deployment endpoint must be an HTTPS DNS origin.
+          label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+          pattern = rf"https://(?:{label}\.)+{label}(?::[0-9]{{1,5}})?/?"
+          if not re.fullmatch(pattern, origin):
+              raise SystemExit("Configure the organization Actions variable PROOFMESH_PRODUCTION_ORIGIN with an HTTPS origin (no path, query, fragment or credentials)")
+          try:
+              port = urlsplit(origin).port
+              if port == 0:
+                  raise ValueError("port zero")
+          except ValueError:
+              raise SystemExit("PROOFMESH_PRODUCTION_ORIGIN has an invalid port")
+          PY
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pm-verifier-production-release
@@ -218,11 +240,9 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
       - name: External production worker endpoint smoke check
-        env:
-          PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
         run: |
           set -euo pipefail
-          base="${PRODUCTION_HEALTH_BASE%/}"
+          base="${PROOFMESH_PRODUCTION_ORIGIN%/}"
           claim_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/claim")"
           if [ "$claim_code" != "401" ]; then
             echo "Expected 401 from anonymous POST /v1/claim, got ${claim_code}" >&2
