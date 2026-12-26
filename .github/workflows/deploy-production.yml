@@ -155,9 +155,9 @@ jobs:
           origin = os.environ.get("PROOFMESH_PRODUCTION_ORIGIN", "")
           # The public deployment endpoint must be an HTTPS DNS origin.
           label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-          pattern = rf"https://(?:{label}\.)+{label}(?::[0-9]{{1,5}})?/?"
+          pattern = rf"https://(?:{label}\.)+{label}(?::[0-9]{{1,5}})?"
           if not re.fullmatch(pattern, origin):
-              raise SystemExit("Configure the organization Actions variable PROOFMESH_PRODUCTION_ORIGIN with an HTTPS origin (no path, query, fragment or credentials)")
+              raise SystemExit("Configure the organization Actions variable PROOFMESH_PRODUCTION_ORIGIN with a bare HTTPS origin (no trailing slash, path, query, fragment or credentials)")
           try:
               port = urlsplit(origin).port
               if port == 0:
@@ -242,7 +242,7 @@ jobs:
       - name: External production worker endpoint smoke check
         run: |
           set -euo pipefail
-          base="${PROOFMESH_PRODUCTION_ORIGIN%/}"
+          base="${PROOFMESH_PRODUCTION_ORIGIN}"
           claim_code="$(curl -sS --compressed -o /dev/null -w '%{http_code}' --max-time 15 -X POST "${base}/v1/claim")"
           if [ "$claim_code" != "401" ]; then
             echo "Expected 401 from anonymous POST /v1/claim, got ${claim_code}" >&2
