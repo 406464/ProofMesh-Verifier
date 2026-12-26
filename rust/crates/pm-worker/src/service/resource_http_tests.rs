@@ -5,6 +5,8 @@ use std::sync::mpsc;
 mod capacity_keepalive_tests;
 #[path = "completion_compat.rs"]
 mod completion_compat;
+#[path = "failover_tests.rs"]
+mod failover_tests;
 #[path = "probe_422_tests.rs"]
 mod probe_422_tests;
 
@@ -164,7 +166,8 @@ fn paused_once_and_failed_writes_never_leak_a_reservation() {
             "paused" => assert_eq!(result, Ok(TickOutcome::Paused)),
             "bad_ack" => assert_eq!(result, Err(ServiceError::Decode("lease transition"))),
             "idle" => assert_eq!(result, Ok(TickOutcome::Idle)),
-            _ => assert_eq!(result, Err(ServiceError::Transport)),
+            "start" => assert_eq!(result, Err(ServiceError::Transport)),
+            _ => assert_eq!(result, Err(ServiceError::Disconnected)),
         }
         join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
@@ -1671,52 +1674,6 @@ fn gateway_502_on_start_never_declines_and_never_leaks_reservation() {
         }
         join_test_http(server);
         assert_eq!(cfg.ledger.used(), (0, 0, 0));
-    }
-}
-
-#[test]
-fn gateway_502_across_capacity_claim_and_complete_never_leaks_reservation() {
-    for stage in ["capacity", "claim", "complete"] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = test_cfg(dir.path().to_owned(), None, None, None);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        cfg.base = format!("http://{}/", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        let server = thread::spawn(move || {
-            let mut stream = expect_http(&listener, "/v1/capacity");
-            if stage == "capacity" {
-                write_http_gateway_502(&mut stream);
-                return;
-            }
-            write_http_json(&mut stream, "200 OK", &resource_ack());
-
-            let mut stream = expect_http(&listener, "/v1/resource-claim");
-            if stage == "claim" {
-                write_http_gateway_502(&mut stream);
-                return;
-            }
-            let request = sample_req("lab725:holdout-check", b"{}");
-            let lease = sample_lease(&request, 220);
-            write_http_json(
-                &mut stream,
-                "200 OK",
-                &json!({"request": request, "lease": lease}),
-            );
-
-            let mut stream = expect_http(&listener, "/v1/start");
-            write_http_json(&mut stream, "200 OK", &json!({"status": "started"}));
-
-            let mut stream = expect_http(&listener, "/v1/complete");
-            write_http_gateway_502(&mut stream);
-        });
-        let client = loopback_test_client(Duration::from_secs(5));
-        let renew_client = build_renew_client(&cfg.base).unwrap();
-        let shutdown = ShutdownControl::new(cfg.drain_timeout, false);
-        let result = tick(&client, &renew_client, &cfg, &shutdown, false);
-        assert_eq!(result, Err(ServiceError::HttpStatus(502)), "stage={stage}");
-        join_test_http(server);
-        assert_eq!(cfg.ledger.used(), (0, 0, 0), "stage={stage}");
     }
 }
 
