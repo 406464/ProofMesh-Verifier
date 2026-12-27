@@ -1,3 +1,4 @@
+use crate::probe_classify::{resource_failure_code, MEMORY_LIMIT};
 use crate::{run_with_lean_env, LeanEnv, Limits, RunOptions, SandboxPolicy, Termination};
 use pm_verifier_domain::ExecutionClass;
 use std::{ffi::OsStr, path::Path, process::ExitStatus, sync::atomic::AtomicBool};
@@ -30,7 +31,7 @@ pub(crate) fn valid_declaration(declaration: &str) -> bool {
     })
 }
 
-fn has_source_error(diagnostic: &str) -> bool {
+pub(crate) fn has_source_error(diagnostic: &str) -> bool {
     diagnostic.lines().any(|line| {
         let Some(location) = line.strip_prefix("<stdin>:") else {
             return false;
@@ -51,50 +52,13 @@ fn has_source_error(diagnostic: &str) -> bool {
     })
 }
 
-const MEMORY_LIMIT: &str = "Lean reached its configured memory limit (-M)";
-
-// Match the verifier's direct process signals and the corresponding shell exit codes.
 fn resource_failure(status: &ExitStatus, diagnostic: &str) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     use std::os::unix::process::ExitStatusExt;
     let code = status.code();
     #[cfg(target_os = "linux")]
     let code = code.or_else(|| status.signal().map(|signal| 128 + signal));
-    match code {
-        Some(137) => return Some("compiler process killed by sandbox OOM or SIGKILL (exit 137)"),
-        Some(124 | 143) => return Some("compiler process exceeded its sandbox time budget"),
-        Some(134) if diagnostic.lines().any(lean_memory_abort) => {
-            return Some(MEMORY_LIMIT);
-        }
-        Some(134) if diagnostic.lines().any(bad_alloc_abort) => {
-            return Some("compiler aborted with std::bad_alloc (out of memory)");
-        }
-        _ => {}
-    }
-    // Python's reported_out_of_memory matches complete words, case-insensitively.
-    let text = diagnostic.to_ascii_lowercase();
-    let word = |c: char| c.is_alphanumeric() || c == '_';
-    let oom = text.match_indices("out of memory").any(|(i, matched)| {
-        !text[..i].ends_with(word) && !text[i + matched.len()..].starts_with(word)
-    });
-    oom.then_some("compiler reported out of memory")
-}
-
-// A source error quoting memory_exception is not a runtime abort.
-fn lean_memory_abort(line: &str) -> bool {
-    line.strip_prefix(concat!(
-        "libc++abi: terminating due to uncaught exception of type lean::memory_exception: ",
-        "excessive memory consumption detected at '",
-    ))
-    .and_then(|s| s.strip_suffix("' (potential solution: increase memory consumption threshold)"))
-    .is_some_and(|site| !site.is_empty() && !site.contains(['\'', '\r']))
-}
-
-fn bad_alloc_abort(line: &str) -> bool {
-    let trimmed = line.trim_end_matches('\r');
-    trimmed
-        == "libc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc"
-        || trimmed == "terminate called after throwing an instance of 'std::bad_alloc'"
+    resource_failure_code(code, diagnostic)
 }
 
 pub fn run_trusted_probe(
@@ -165,7 +129,7 @@ fn inject_bindings_at(
     (out, insert_after_line, injected_lines)
 }
 
-fn insert_frozen_bindings(
+pub(crate) fn insert_frozen_bindings(
     source: &str,
     frozen_checks: &[(&str, String)],
 ) -> (String, usize, usize) {
@@ -367,7 +331,11 @@ fn insert_frozen_bindings(
     inject_bindings_at(source, frozen_checks, insert_byte, insert_after_line)
 }
 
-fn remap_stdin_lines(diagnostic: &str, insert_after_line: usize, injected_lines: usize) -> String {
+pub(crate) fn remap_stdin_lines(
+    diagnostic: &str,
+    insert_after_line: usize,
+    injected_lines: usize,
+) -> String {
     if injected_lines == 0 {
         return diagnostic.to_owned();
     }
@@ -854,7 +822,11 @@ fn parse_axiom_reports<'a>(
     Ok(reports.into_iter().rev().collect())
 }
 
-fn audit_axiom_reports(diagnostic: &str, targets: &[&str], require_sentinel: bool) -> ProbeOutcome {
+pub(crate) fn audit_axiom_reports(
+    diagnostic: &str,
+    targets: &[&str],
+    require_sentinel: bool,
+) -> ProbeOutcome {
     let fail = |class, msg| ProbeOutcome::Failed {
         class,
         diagnostic: msg,
