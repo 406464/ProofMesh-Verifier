@@ -86,6 +86,7 @@ fn job_status_label(outcome: Outcome, failure_class: Option<FailureClass>) -> &'
 
 #[derive(Default)]
 pub struct TelemetryTracker {
+    capacity_evictions: u64,
     enqueued_at_ms: HashMap<String, u64>,
     claimed_at_ms: HashMap<String, u64>,
     queue_wait_ms: VecDeque<u64>,
@@ -98,6 +99,10 @@ pub struct TelemetryTracker {
 }
 
 impl TelemetryTracker {
+    pub fn record_capacity_eviction(&mut self) {
+        self.capacity_evictions += 1;
+    }
+
     pub fn record_enqueue(&mut self, request_id: &str, ts_ms: u64) {
         if self.enqueued_at_ms.len() >= MAX_TRACKED_TIMESTAMPS
             && !self.enqueued_at_ms.contains_key(request_id)
@@ -225,6 +230,7 @@ impl TelemetryTracker {
             obj.insert(
                 "queue_metrics".into(),
                 json!({
+                    "capacity_evictions_total": self.capacity_evictions,
                     "by_class": self.attempt_classes,
                     "by_worker": self.by_worker,
                     "by_member": self.by_member,

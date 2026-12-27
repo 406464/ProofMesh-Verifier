@@ -216,6 +216,16 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    fn settled_at(&self) -> Option<u64> {
+        match self.state {
+            JobState::Queued | JobState::Leased => None,
+            JobState::Completed | JobState::Exhausted => Some(
+                self.dispatch_timeout_at()
+                    .unwrap_or_else(|| self.attempt_history.last().map_or(0, |a| a.recorded_at)),
+            ),
+        }
+    }
+
     pub fn resource_config_id(&self) -> Option<&str> {
         self.resource.as_ref().map(|lease| lease.config_id.as_str())
     }
@@ -1021,10 +1031,9 @@ impl QueueState {
         })
     }
 
-    /// Keep settled jobs for the full `retention_secs` after their last attempt.
-    /// The Host does not acknowledge consumption, so a full queue must refuse new
-    /// work before evicting unexpired results. With time expiry disabled (zero),
-    /// keep the latest `max_retained` settled jobs. Return IDs for sidecar cleanup.
+    /// Expire settled jobs after `retention_secs`, or keep the latest
+    /// `max_retained` settled jobs when zero. Return IDs for sidecar cleanup.
+    /// Server admission may separately evict a result at the hard limit.
     pub fn prune_completed(
         &mut self,
         now: u64,
@@ -1034,11 +1043,8 @@ impl QueueState {
         let mut candidates: Vec<_> = self
             .jobs
             .values()
-            .filter(|job| matches!(job.state, JobState::Completed | JobState::Exhausted))
             .filter_map(|job| {
-                let finished_at = job
-                    .dispatch_timeout_at()
-                    .unwrap_or_else(|| job.attempt_history.last().map_or(0, |a| a.recorded_at));
+                let finished_at = job.settled_at()?;
                 (now.saturating_sub(finished_at) >= retention_secs)
                     .then(|| (finished_at, job.enqueue_seq, job.request.request_id.clone()))
             })
@@ -1050,11 +1056,42 @@ impl QueueState {
 
         let mut pruned = Vec::with_capacity(candidates.len());
         for (_, _, request_id) in candidates {
-            self.jobs.remove(&request_id);
-            self.receipts.remove(&request_id);
+            self.remove_settled(&request_id);
             pruned.push(request_id);
         }
         pruned
+    }
+
+    fn remove_settled(&mut self, id: &str) {
+        self.jobs.remove(id);
+        self.receipts.remove(id);
+    }
+
+    /// After normal pruning, make room for one new server request in the same
+    /// transaction. Existing IDs must reach the usual replay/conflict checks.
+    /// Valid snapshots never exceed either limit and every receipt belongs to
+    /// a completed job, so at most one removal is needed.
+    pub fn evict_for_admission(&mut self, request_id: &str) -> Result<Option<String>, QueueError> {
+        let receipts_full = self.receipts.len() >= MAX_QUEUE_RECEIPTS;
+        if (self.jobs.len() < MAX_QUEUE_JOBS && !receipts_full)
+            || self.jobs.contains_key(request_id)
+        {
+            return Ok(None);
+        }
+        let (_, id) = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| !receipts_full || job.state == JobState::Completed)
+            .filter_map(|(id, job)| Some((job.settled_at()?, id)))
+            .min()
+            .ok_or(QueueError::CapacityExceeded(if receipts_full {
+                "receipts"
+            } else {
+                "jobs"
+            }))?;
+        let id = id.clone();
+        self.remove_settled(&id);
+        Ok(Some(id))
     }
 }
 
