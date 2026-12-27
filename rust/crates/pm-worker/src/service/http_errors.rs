@@ -1,6 +1,6 @@
 //! Actionable HTTP error diagnostics, bounded `probe_failed` cooldown backoff,
 //! and Lean thread guardrails for `pm-worker`.
-use super::{touch_heartbeat, ServiceError, ShutdownControl, ShutdownPhase};
+use super::{retry::status_error, touch_heartbeat, ServiceError, ShutdownControl, ShutdownPhase};
 use pm_verifier_contract::protocol::{FailureClass, Outcome};
 use serde::Deserialize;
 use std::{
@@ -108,6 +108,10 @@ pub(super) fn check_status(
         return Ok(resp);
     }
     let code = status.as_u16();
+    // Do not let a stalled gateway error body consume the failover budget.
+    if matches!(code, 429 | 502..=504) {
+        return Err(status_error(&resp));
+    }
     let endpoint = resp.url().path().to_owned();
     let body = read_bounded_body(resp);
     let parsed = parse_error_body(&body);
@@ -136,6 +140,9 @@ pub(super) fn classify_complete_error(
     summary: &CompleteLogSummary,
 ) -> ServiceError {
     let code = resp.status().as_u16();
+    if matches!(code, 429 | 502..=504) {
+        return status_error(&resp);
+    }
     let endpoint = resp.url().path().to_owned();
     let body = read_bounded_body(resp);
     let parsed = parse_error_body(&body);
@@ -199,20 +206,26 @@ pub(super) fn sleep_probe_cooldown(
     shutdown: &ShutdownControl,
 ) {
     let total = Duration::from_secs(clamp_probe_cooldown_secs(cooldown_secs));
-    let deadline = Instant::now() + total;
-    let mut next_heartbeat = Instant::now() + HEARTBEAT_REFRESH_STEP;
-    touch_heartbeat(heartbeat_file);
-    while shutdown.phase() == ShutdownPhase::Running {
-        let now = Instant::now();
-        if now >= deadline {
+    sleep_with_heartbeat(total, heartbeat_file, shutdown);
+}
+
+pub(super) fn sleep_with_heartbeat(
+    total: Duration,
+    heartbeat_file: &Path,
+    shutdown: &ShutdownControl,
+) {
+    let start = Instant::now();
+    loop {
+        touch_heartbeat(heartbeat_file);
+        if shutdown.phase() != ShutdownPhase::Running || start.elapsed() >= total {
             break;
         }
-        if now >= next_heartbeat {
-            touch_heartbeat(heartbeat_file);
-            next_heartbeat = now + HEARTBEAT_REFRESH_STEP;
-        }
-        let step = (deadline - now).min(SLEEP_POLL_STEP);
-        thread::sleep(step);
+        sleep_interruptible(
+            total
+                .saturating_sub(start.elapsed())
+                .min(HEARTBEAT_REFRESH_STEP),
+            shutdown,
+        );
     }
 }
 

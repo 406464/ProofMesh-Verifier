@@ -1,5 +1,6 @@
 //! Capacity announcement tracking and best-effort mid-job keepalive scheduling.
 
+use super::retry::{decode_error, transport_error, Retry};
 use super::{
     capacity_payload, capacity_url, check_status, run_until_force_stop, scoped_request,
     CapacityReply, ExitSignal, InterruptibleOp, RenewControl, ServiceConfig, ServiceError,
@@ -227,6 +228,7 @@ pub(super) fn announce_capacity(
     available_slots: u8,
     reason: &str,
     shutdown: &ShutdownControl,
+    retry: &Retry,
 ) -> Result<Option<CapacityReply>, ServiceError> {
     let body = capacity_payload(cfg, available_slots, reason);
     let clamped_slots = body["available_slots"].as_u64().unwrap_or(0) as u8;
@@ -237,15 +239,15 @@ pub(super) fn announce_capacity(
         .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
         .bearer_auth(&cfg.token)
         .json(&body);
-    let recorded_body = body.clone();
+    let req = retry.request(req)?;
     match run_until_force_stop(shutdown, move || {
-        let response = req.send().map_err(|_| ServiceError::Transport)?;
+        let response = req.send().map_err(transport_error)?;
         parse_capacity_response(response)
     }) {
         InterruptibleOp::Completed(Ok(reply)) => {
             cfg.capacity_tracker.record_announced(
                 &announcement,
-                recorded_body,
+                body,
                 clamped_slots,
                 Instant::now(),
             );
@@ -271,12 +273,17 @@ pub(super) fn parse_capacity_response(
             "unexpected capacity status; upgrade Server",
         ));
     }
-    let reply = response.json::<CapacityReply>().ok().filter(|reply| {
-        reply.protocol == 1 && reply.resource_decline && (1..=90).contains(&reply.ttl_secs)
-    });
-    reply.ok_or(ServiceError::Config(
+    let invalid = ServiceError::Config(
         "invalid capacity protocol response; upgrade Server before starting Worker",
-    ))
+    );
+    let reply = response
+        .json::<CapacityReply>()
+        .map_err(|err| decode_error(err, invalid.clone()))?;
+    if reply.protocol == 1 && reply.resource_decline && (1..=90).contains(&reply.ttl_secs) {
+        Ok(reply)
+    } else {
+        Err(invalid)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,7 +295,8 @@ pub(super) enum KeepaliveStep {
 pub(super) struct CapacityKeepaliveLoop {
     ka: CapacityKeepalive,
     interval: Duration,
-    next_due: Instant,
+    next_due: Option<Instant>,
+    retry: Retry,
 }
 
 impl CapacityKeepaliveLoop {
@@ -301,7 +309,8 @@ impl CapacityKeepaliveLoop {
         Self {
             ka,
             interval,
-            next_due: base + interval,
+            next_due: Some(base + interval),
+            retry: Retry::default(),
         }
     }
 
@@ -316,16 +325,20 @@ impl CapacityKeepaliveLoop {
         token: &str,
         shutdown: &ShutdownControl,
     ) -> KeepaliveStep {
-        if shutdown.phase() != ShutdownPhase::Running || Instant::now() < self.next_due {
+        if shutdown.phase() != ShutdownPhase::Running
+            || self.next_due.is_none_or(|due| Instant::now() < due)
+        {
             return KeepaliveStep::Continue;
         }
         let snapshot = self.ka.tracker.positive_snapshot();
         match snapshot {
             None => {
-                self.next_due = Instant::now() + self.interval;
+                self.retry = Retry::default();
+                self.next_due = Some(Instant::now() + self.interval);
             }
             Some(entry) if entry.last_sent.elapsed() < self.interval => {
-                self.next_due = entry.last_sent + self.interval;
+                self.retry = Retry::default();
+                self.next_due = Some(entry.last_sent + self.interval);
             }
             Some(entry) => {
                 let req = self
@@ -335,8 +348,9 @@ impl CapacityKeepaliveLoop {
                     .header(CAPACITY_SEQ_HEADER, &entry.header_value)
                     .bearer_auth(token)
                     .json(&entry.body);
+                let req = self.retry.request(req);
                 match run_until_force_stop(shutdown, move || {
-                    let resp = req.send().map_err(|_| ServiceError::Transport)?;
+                    let resp = req?.send().map_err(transport_error)?;
                     parse_capacity_response(resp)
                 }) {
                     InterruptibleOp::ForceStopped => return KeepaliveStep::ForceStopped,
@@ -380,7 +394,7 @@ impl CapacityKeepaliveLoop {
                                         );
                                     }
                                 }
-                                self.next_due = now_inst + self.interval;
+                                self.next_due = Some(now_inst + self.interval);
                             }
                             ShutdownPhase::Running => match op {
                                 InterruptibleOp::Completed(Ok(reply)) => {
@@ -389,20 +403,28 @@ impl CapacityKeepaliveLoop {
                                         .refresh_timestamp_if_seq(entry.seq, now_inst);
                                     let updated_iv =
                                         compute_capacity_keepalive_interval(reply.ttl_secs);
+                                    self.retry = Retry::default();
                                     self.interval = updated_iv;
-                                    self.next_due = now_inst + updated_iv;
+                                    self.next_due = Some(now_inst + updated_iv);
                                 }
-                                InterruptibleOp::Completed(Err(_))
-                                | InterruptibleOp::Disconnected => {
-                                    eprintln!(
-                                        "verifier service warning: best-effort capacity keepalive failed"
-                                    );
-                                    self.next_due = now_inst
-                                        + self.interval.min(Duration::from_secs(
-                                            CAPACITY_KEEPALIVE_RETRY_SECS,
-                                        ));
+                                failed => {
+                                    let err = match failed {
+                                        InterruptibleOp::Completed(Err(err)) => err,
+                                        _ => ServiceError::Transport,
+                                    };
+                                    eprintln!("verifier service warning: capacity keepalive failed ({err})");
+                                    // Stop optional announcements on authentication
+                                    // or protocol rejection for this job.
+                                    self.next_due = if err.is_transient() {
+                                        let delay = self.retry.delay(
+                                            &err,
+                                            Duration::from_secs(CAPACITY_KEEPALIVE_RETRY_SECS),
+                                        );
+                                        now_inst.checked_add(delay)
+                                    } else {
+                                        None
+                                    };
                                 }
-                                InterruptibleOp::ForceStopped => unreachable!(),
                             },
                         }
                     }
