@@ -603,18 +603,32 @@ impl Verifier<'_> {
                 crate::record_thread_peak_rss_kb(peak_rss_kb);
                 outcome
             }
-            None => probe::execute_targets(
-                &request,
-                limits,
-                stop,
-                Some(version),
-                make_audit(),
-                &frozen_checks,
-                effective_lake,
-                effective_lean_path,
-                &self.sandbox,
-                &ro_binds,
-            ),
+            None => {
+                if stop.load(Ordering::Acquire) {
+                    return finish(true, false, Some(Transport), "verification cancelled");
+                }
+                limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
+                if limits.timeout.is_zero() {
+                    return finish(
+                        true,
+                        false,
+                        Some(ResourceLimit),
+                        "verification deadline exceeded",
+                    );
+                }
+                probe::execute_targets(
+                    &request,
+                    limits,
+                    stop,
+                    Some(version),
+                    make_audit(),
+                    &frozen_checks,
+                    effective_lake,
+                    effective_lean_path,
+                    &self.sandbox,
+                    &ro_binds,
+                )
+            }
         };
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");

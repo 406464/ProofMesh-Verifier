@@ -16,11 +16,15 @@
 //! - Verdict parity: frozen bindings, `#print axioms`, template sentinel,
 //!   version marker verification, `sorry` detection, and OOM/signal failure
 //!   classification reuse the exact `probe.rs` logic.
+//! - Sandbox policy parity: until PR 2 implements verifiable Bubblewrap /
+//!   namespace isolation inside the supervisor, only `SandboxPolicy::Direct`
+//!   routes through prewarm; `SandboxPolicy::Bubblewrap` stays on the full
+//!   cold `bwrap` path so isolation is never downgraded.
 //! - Isolation & self-healing: supervisor runs in its own single-threaded
 //!   process group (`LEAN_NUM_THREADS=0`, `parent_threads == 1` verified on
 //!   handshake); any baseline mismatch, crash, missing `child_isolated`
-//!   attestation, or protocol anomaly kills the parent and optionally falls
-//!   back cleanly to cold execution.
+//!   attestation, protocol anomaly, timeout, or cancellation kills the parent
+//!   and rebuilds cleanly.
 
 pub mod protocol;
 pub mod supervisor;
@@ -160,6 +164,17 @@ impl PrewarmPool {
             ));
         }
 
+        // Never downgrade a caller that requested Bubblewrap isolation: keep
+        // Bubblewrap requests on the full cold `bwrap` path until PR 2
+        // implements verifiable namespace isolation inside the supervisor.
+        let readonly_stdin = match sandbox {
+            SandboxPolicy::Direct { readonly_stdin } => *readonly_stdin,
+            SandboxPolicy::Bubblewrap { .. } => {
+                self.runtime.record_cold_fallback();
+                return None;
+            }
+        };
+
         // Only route through prewarm when the module's header imports match
         // `prewarm_imports` exactly and can be stripped cleanly line-for-line.
         let stripped_source =
@@ -217,7 +232,7 @@ impl PrewarmPool {
             threads: probe.threads,
             timeout_ms: limits.timeout.as_millis().min(u128::from(u64::MAX)) as u64,
             output_bytes: limits.output_bytes,
-            readonly_stdin: sandbox.readonly_stdin(),
+            readonly_stdin,
         };
 
         match self.runtime.run_request(

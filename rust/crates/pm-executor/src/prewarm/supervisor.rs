@@ -8,7 +8,7 @@ use super::PrewarmConfig;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,10 +77,48 @@ struct ActiveSession {
     requests_on_parent: u64,
 }
 
+struct PoolSlot {
+    busy: bool,
+    active: Option<ActiveSession>,
+    active_pid: Option<u32>,
+    shutdown_requested: bool,
+}
+
+struct SlotLease<'a> {
+    runtime: &'a PoolRuntime,
+    active: Option<ActiveSession>,
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        let mut to_terminate = None;
+        {
+            let mut slot = self.runtime.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.shutdown_requested {
+                to_terminate = self.active.take();
+                slot.active = None;
+                slot.active_pid = None;
+            } else {
+                slot.active_pid = self
+                    .active
+                    .as_ref()
+                    .map(|a| a.session.ready_banner().parent_pid);
+                slot.active = self.active.take();
+            }
+            slot.busy = false;
+            self.runtime.cvar.notify_all();
+        }
+        if let Some(mut stale) = to_terminate {
+            stale.session.terminate();
+        }
+    }
+}
+
 pub(crate) struct PoolRuntime {
     config: PrewarmConfig,
     factory: Box<dyn SessionFactory>,
-    active: Mutex<Option<ActiveSession>>,
+    slot: Mutex<PoolSlot>,
+    cvar: Condvar,
     next_request_id: AtomicU64,
     requests_served: AtomicU64,
     cold_fallbacks: AtomicU64,
@@ -92,7 +130,13 @@ impl PoolRuntime {
         Self {
             config,
             factory,
-            active: Mutex::new(None),
+            slot: Mutex::new(PoolSlot {
+                busy: false,
+                active: None,
+                active_pid: None,
+                shutdown_requested: false,
+            }),
+            cvar: Condvar::new(),
             next_request_id: AtomicU64::new(1),
             requests_served: AtomicU64::new(0),
             cold_fallbacks: AtomicU64::new(0),
@@ -110,11 +154,10 @@ impl PoolRuntime {
 
     pub(crate) fn stats(&self) -> PrewarmStats {
         let parent_pid = self
-            .active
+            .slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|a| a.session.ready_banner().parent_pid);
+            .active_pid;
         PrewarmStats {
             requests_served: self.requests_served.load(Ordering::Relaxed),
             cold_fallbacks: self.cold_fallbacks.load(Ordering::Relaxed),
@@ -124,10 +167,51 @@ impl PoolRuntime {
     }
 
     pub(crate) fn shutdown(&self) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut active) = guard.take() {
+        let stale = {
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.shutdown_requested = true;
+            slot.active_pid = None;
+            slot.active.take()
+        };
+        if let Some(mut active) = stale {
             active.session.terminate();
         }
+    }
+
+    fn acquire_lease<'a>(
+        &'a self,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<SlotLease<'a>, DispatchResult> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        while slot.busy {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(DispatchResult::Cancelled);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(DispatchResult::TimedOut);
+            }
+            let wait = Duration::from_millis(25).min(remaining);
+            let (guard, _) = self
+                .cvar
+                .wait_timeout(slot, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = guard;
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(DispatchResult::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(DispatchResult::TimedOut);
+        }
+        slot.busy = true;
+        slot.shutdown_requested = false;
+        let active = slot.active.take();
+        Ok(SlotLease {
+            runtime: self,
+            active,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -145,28 +229,29 @@ impl PoolRuntime {
             return DispatchResult::Cancelled;
         }
         let deadline = Instant::now() + timeout;
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lease = match self.acquire_lease(deadline, cancelled) {
+            Ok(l) => l,
+            Err(early) => return early,
+        };
 
-        let needs_recycle = guard.as_ref().is_some_and(|a| {
+        let needs_recycle = lease.active.as_ref().is_some_and(|a| {
             a.key != key
                 || (self.config.max_requests_per_parent > 0
                     && a.requests_on_parent >= self.config.max_requests_per_parent)
         });
         if needs_recycle {
-            if let Some(mut old) = guard.take() {
+            if let Some(mut old) = lease.active.take() {
                 old.session.terminate();
                 self.parent_restarts.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        if guard.is_none() {
-            let spawn_timeout = self
-                .config
-                .startup_timeout
-                .min(deadline.saturating_duration_since(Instant::now()));
-            if spawn_timeout.is_zero() {
+        if lease.active.is_none() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return DispatchResult::TimedOut;
             }
+            let spawn_timeout = self.config.startup_timeout.min(remaining);
             let spec = SpawnSpec {
                 supervisor_bin: &self.config.supervisor_bin,
                 directory,
@@ -178,6 +263,9 @@ impl PoolRuntime {
                 Ok(s) => s,
                 Err(SessionError::Cancelled) => return DispatchResult::Cancelled,
                 Err(SessionError::TimedOut) => {
+                    if Instant::now() >= deadline {
+                        return DispatchResult::TimedOut;
+                    }
                     self.cold_fallbacks.fetch_add(1, Ordering::Relaxed);
                     return DispatchResult::FallbackToCold(
                         "prewarm supervisor startup timed out".into(),
@@ -194,37 +282,65 @@ impl PoolRuntime {
                 self.cold_fallbacks.fetch_add(1, Ordering::Relaxed);
                 return DispatchResult::FallbackToCold(err);
             }
-            *guard = Some(ActiveSession {
+            lease.active = Some(ActiveSession {
                 key,
                 session,
                 requests_on_parent: 0,
             });
         }
 
+        let remaining_after_spawn = deadline.saturating_duration_since(Instant::now());
+        if cancelled.load(Ordering::Acquire) {
+            return DispatchResult::Cancelled;
+        }
+        if remaining_after_spawn.is_zero() {
+            return DispatchResult::TimedOut;
+        }
+        req.timeout_ms = remaining_after_spawn.as_millis().min(u128::from(u64::MAX)) as u64;
         req.request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let active = guard.as_mut().expect("active session initialized");
+
+        let active = lease.active.as_mut().expect("active session initialized");
         let exec_res = active.session.execute(&req, deadline, cancelled);
 
         match exec_res {
             Ok(resp) => {
-                let anomaly = if resp.request_id != req.request_id {
-                    Some(format!(
+                if resp.request_id != req.request_id {
+                    if let Some(mut bad) = lease.active.take() {
+                        bad.session.terminate();
+                    }
+                    self.parent_restarts.fetch_add(1, Ordering::Relaxed);
+                    self.cold_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    return DispatchResult::FallbackToCold(format!(
                         "prewarm response request_id {} != expected {}",
                         resp.request_id, req.request_id
-                    ))
-                } else if resp.status == ResponseStatus::InternalError {
+                    ));
+                }
+                // Recycle parent on protocol-level timeout or cancellation so
+                // transport and protocol termination paths share the same
+                // fail-closed lifecycle contract.
+                if matches!(
+                    resp.status,
+                    ResponseStatus::TimedOut | ResponseStatus::Cancelled
+                ) {
+                    if let Some(mut stale) = lease.active.take() {
+                        stale.session.terminate();
+                    }
+                    self.parent_restarts.fetch_add(1, Ordering::Relaxed);
+                    return DispatchResult::Response(resp);
+                }
+                let anomaly = if resp.status == ResponseStatus::InternalError {
                     Some(format!(
                         "prewarm supervisor reported internal error: {}",
                         resp.diagnostic
                     ))
-                } else if resp.status != ResponseStatus::Cancelled && !resp.child_isolated {
+                } else if !resp.child_isolated {
                     Some("prewarm response lacked child_isolated attestation".into())
                 } else {
                     None
                 };
 
                 if let Some(reason) = anomaly {
-                    if let Some(mut bad) = guard.take() {
+                    if let Some(mut bad) = lease.active.take() {
                         bad.session.terminate();
                     }
                     self.parent_restarts.fetch_add(1, Ordering::Relaxed);
@@ -237,23 +353,21 @@ impl PoolRuntime {
                 DispatchResult::Response(resp)
             }
             Err(SessionError::Cancelled) => {
-                // Supervisor may still have an in-flight child or partial frame;
-                // destroy cleanly so the next job gets a pristine parent.
-                if let Some(mut stale) = guard.take() {
+                if let Some(mut stale) = lease.active.take() {
                     stale.session.terminate();
                 }
                 self.parent_restarts.fetch_add(1, Ordering::Relaxed);
                 DispatchResult::Cancelled
             }
             Err(SessionError::TimedOut) => {
-                if let Some(mut stale) = guard.take() {
+                if let Some(mut stale) = lease.active.take() {
                     stale.session.terminate();
                 }
                 self.parent_restarts.fetch_add(1, Ordering::Relaxed);
                 DispatchResult::TimedOut
             }
             Err(SessionError::Broken(reason)) => {
-                if let Some(mut broken) = guard.take() {
+                if let Some(mut broken) = lease.active.take() {
                     broken.session.terminate();
                 }
                 self.parent_restarts.fetch_add(1, Ordering::Relaxed);
@@ -391,6 +505,17 @@ mod linux_proc {
                 .map_err(|e| SessionError::Broken(format!("spawn prewarm supervisor: {e}")))?;
             let stdin = child.stdin.take();
             let stdout = child.stdout.take();
+            if let Some(ref inp) = stdin {
+                let fd = inp.as_raw_fd();
+                // SAFETY: newly created pipe write end owned by this session.
+                if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                    kill_group(&mut child);
+                    return Err(SessionError::Broken(format!(
+                        "set prewarm stdin nonblocking: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+            }
             if let Some(ref out) = stdout {
                 let fd = out.as_raw_fd();
                 // SAFETY: newly created pipe read end owned by this session.
@@ -495,6 +620,42 @@ mod linux_proc {
                 }
             }
         }
+        fn write_all_bounded(
+            &mut self,
+            data: &[u8],
+            deadline: Instant,
+            cancelled: &AtomicBool,
+        ) -> Result<(), SessionError> {
+            let mut written = 0usize;
+            while written < data.len() {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(SessionError::Cancelled);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(SessionError::TimedOut);
+                }
+                let Some(ref mut stdin) = self.stdin else {
+                    return Err(SessionError::Broken("prewarm stdin closed".into()));
+                };
+                match stdin.write(&data[written..]) {
+                    Ok(0) => {
+                        return Err(SessionError::Broken("prewarm stdin closed".into()));
+                    }
+                    Ok(n) => {
+                        written += n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5).min(remaining));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(SessionError::Broken(format!("write prewarm request: {e}")));
+                    }
+                }
+            }
+            Ok(())
+        }
     }
 
     impl PrewarmSession for LinuxProcessSession {
@@ -509,13 +670,7 @@ mod linux_proc {
             cancelled: &AtomicBool,
         ) -> Result<VerifyResponse, SessionError> {
             let encoded = encode_verify_request(req);
-            let Some(ref mut stdin) = self.stdin else {
-                return Err(SessionError::Broken("prewarm stdin closed".into()));
-            };
-            stdin
-                .write_all(encoded.as_bytes())
-                .and_then(|()| stdin.flush())
-                .map_err(|e| SessionError::Broken(format!("write prewarm request: {e}")))?;
+            self.write_all_bounded(encoded.as_bytes(), deadline, cancelled)?;
 
             let max_bytes = max_response_frame_bytes(req.output_bytes);
             let line = self.read_line_bounded(max_bytes, deadline, cancelled)?;

@@ -34,21 +34,31 @@ and ~75.6 MiB PSS per concurrent slot via Linux Copy-on-Write (COW).
    unless `parent_threads == 1` and all baseline pins (`lean_version`,
    `lean_toolchain`, `lake_manifest_sha256`, `project_revision`,
    `prewarm_imports`) match.
-4. **Per-job child isolation (Gate 2)**: Every supervisor result must attest
+4. **Sandbox policy parity & per-job child isolation (Gate 2)**: Until PR 2
+   implements verifiable `Bubblewrap`/namespace isolation inside the
+   supervisor, only `SandboxPolicy::Direct` routes through prewarm; callers
+   requesting `SandboxPolicy::Bubblewrap` stay on the full cold `bwrap` path
+   so isolation is never downgraded. Every supervisor result must attest
    `child_isolated: true` (isolated `0700` work dir, `umask(077)`,
    `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE=0`,
    `RLIMIT_FSIZE=0` when `readonly_stdin`, process-group reap). Missing
    attestation, `request_id` mismatch, or `internal_error` immediately kills
    the supervisor process group and falls back (or fails closed as `EnvFault`
    when `fallback_to_cold == false`).
-5. **Verdict & audit parity (Gate 4)**: Prewarm execution reuses the exact
+5. **End-to-end deadline & cancellation enforcement**: A single job deadline
+   bounds slot queueing (`Condvar::wait_timeout`), non-blocking `stdin` writes
+   (`O_NONBLOCK`), non-blocking `stdout` reads, and any cold fallback (elapsed
+   prewarm time is deducted from `limits.timeout` before falling back to
+   `probe::execute_targets`).
+6. **Verdict & audit parity (Gate 4)**: Prewarm execution reuses the exact
    `probe.rs` frozen-binding insertion, line remapping,
    `ProofMeshSelfcheckLean:<version>` marker verification, `sorry` detection,
    `#print axioms` suffix audit, and OOM/signal `resource_failure_code`
    classification.
-6. **Self-healing & recycling (Gate 5)**: Baseline drift, crashes, timeouts,
-   cancellations, or reaching `max_requests_per_parent` terminate and rebuild
-   a fresh supervisor process group.
+7. **Self-healing & recycling (Gate 5)**: Baseline drift, crashes,
+   transport-level or protocol-level `timed_out` / `cancelled` outcomes, or
+   reaching `max_requests_per_parent` terminate and rebuild a fresh supervisor
+   process group.
 
 ## NDJSON IPC Protocol (`schema: 1`)
 
