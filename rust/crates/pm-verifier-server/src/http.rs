@@ -51,6 +51,7 @@ use std::{
 use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 
 mod capacity;
+mod dispatch_ack;
 mod maintenance;
 mod trusted_completion;
 use capacity::capacity;
@@ -324,6 +325,7 @@ pub fn parse_worker_version(headers: &HeaderMap) -> Result<Option<String>, ApiEr
 
 #[derive(Default)]
 pub struct ClaimMetadata {
+    ack: Option<[u8; 32]>,
     pub display_name: Option<Option<String>>,
     pub worker_version: Option<String>,
 }
@@ -843,7 +845,20 @@ pub(crate) async fn claim_once_for_worker(
     let Some(dispatch_guard) = acquire_worker_dispatch(cfg, identity, generation).await? else {
         return Ok(None);
     };
-    claim_once_for_worker_locked(
+    let ack = metadata.ack;
+    if let Some(key) = ack {
+        if cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .get(&identity.worker_id)
+            .is_some_and(|w| w.recent_claims.contains(&key))
+        {
+            return Err(ApiError::new(Code::CONFLICT, "duplicate_dispatch_id"));
+        }
+    }
+    let result = claim_once_for_worker_locked(
         cfg,
         identity,
         headers,
@@ -853,7 +868,22 @@ pub(crate) async fn claim_once_for_worker(
         &dispatch_guard,
         false,
     )
-    .await
+    .await?;
+    if let (Some(key), Some(_)) = (ack, &result) {
+        if let Some(w) = cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .get_mut(&identity.worker_id)
+        {
+            if w.recent_claims.len() >= 64 {
+                w.recent_claims.pop_front();
+            }
+            w.recent_claims.push_back(key);
+        }
+    }
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -874,6 +904,7 @@ pub(crate) async fn claim_once_for_worker_locked(
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     let modules = worker_lean_modules(headers)?;
+    let ack = metadata.ack;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
     // Enforce active-lease admission cap per worker across compat, draft,
     // and durable trusted queues (1 for legacy /v1/claim, admission_slots for
@@ -949,6 +980,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                 return Ok(None);
             }
             existing.claimed = true;
+            existing.ack = ack;
             let job = existing.clone();
             w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             (false, Some(job), false)
@@ -975,6 +1007,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             job.config_id.clone_from(&w.capacity_config_id);
             w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             job.claimed = true;
+            job.ack = ack;
             w.synthetic = Some(job.clone());
             (false, Some(job), false)
         } else {
@@ -1105,7 +1138,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                         return Ok((None, true));
                     };
                     if let Some((config_id, _, _)) = &trusted_resource_config {
-                        q.enable_resources(&lease, config_id)?;
+                        q.enable_resources_with_ack(&lease, config_id, ack)?;
                     }
                     let job = q.status(&lease.request_id)?.request;
                     if job.capability != c.cap || job.environment_id != c.environment {
@@ -1180,6 +1213,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                 t,
                 cfg.lease_ttl_secs,
                 admission_cap,
+                ack,
             )
             .map(|res| (res, t))
         };
@@ -1359,6 +1393,10 @@ async fn claim_inner(
         }
         None
     };
+    let ack = match &capacity_poll {
+        Some((generation, _)) => dispatch_ack::claim_key(&headers, &identity, *generation)?,
+        None => None,
+    };
     let supports_allow_sorry = worker_supports_allow_sorry(&headers, &identity);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let unused_notify = Notify::new();
@@ -1419,6 +1457,7 @@ async fn claim_inner(
             &headers,
             supports_allow_sorry,
             ClaimMetadata {
+                ack,
                 display_name: display_name.take(),
                 worker_version: worker_version.take(),
             },
@@ -1492,6 +1531,7 @@ async fn start_execution(
     if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
     }
+    let ack = dispatch_ack::start_key(&headers, &identity)?;
     let t = now();
     {
         let mut reg = cfg.registry.lock().unwrap();
@@ -1504,11 +1544,12 @@ async fn start_execution(
                 if s.lease.lease_id != r.lease_id
                     || s.lease.expires_at <= t
                     || s.config_id.is_none()
-                    || s.started
+                    || (s.started && (ack.is_none() || s.ack != ack))
                 {
                     return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
                 }
                 s.started = true;
+                s.ack = ack;
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 return Ok(Json(json!({"status":"started"})));
             }
@@ -1518,7 +1559,7 @@ async fn start_execution(
         let started_draft = {
             let mut dq = cfg.draft_queue.lock().unwrap();
             if dq.contains_active(&r.request_id) {
-                dq.start(&r.request_id, &r.lease_id, &identity.worker_id, t)?;
+                dq.start_with_ack(&r.request_id, &r.lease_id, &identity.worker_id, t, ack)?;
                 true
             } else {
                 false
@@ -1537,8 +1578,8 @@ async fn start_execution(
     let worker = identity.worker_id.clone();
     run_blocking(cfg.clone(), move |c| {
         c.queue.transact_maybe(|q| {
-            q.start_execution(&req, &lease, &worker, now())?;
-            Ok(((), true))
+            let changed = q.start_execution_with_ack(&req, &lease, &worker, now(), ack)?;
+            Ok(((), changed))
         })
     })
     .await?;
@@ -2611,6 +2652,7 @@ pub fn build_worker_router(cfg: App) -> Router {
         .route("/v1/capacity", post(capacity))
         .route("/v1/claim", post(claim))
         .route("/v1/resource-claim", post(resource_claim))
+        .route("/v1/dispatch-ack", post(dispatch_ack::lookup))
         .route("/v1/start", post(start_execution))
         .route("/v1/decline", post(decline_resources))
         .route("/v1/payload", post(fetch_payload))

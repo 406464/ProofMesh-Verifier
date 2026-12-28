@@ -77,7 +77,7 @@ pub(super) struct Retry {
 }
 
 impl Retry {
-    fn fast_delay(&mut self, err: &ServiceError) -> Option<Duration> {
+    pub(super) fn fast_delay(&mut self, err: &ServiceError) -> Option<Duration> {
         if !matches!(
             err,
             ServiceError::Disconnected | ServiceError::HttpStatus(502..=504)

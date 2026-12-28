@@ -202,7 +202,7 @@ pub(super) async fn capacity(
         notify.notify_waiters();
     }
     Ok(Json(
-        json!({"protocol":1,"resource_decline":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
+        json!({"protocol":1,"resource_decline":true,"dispatch_ack":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
     ))
 }
 

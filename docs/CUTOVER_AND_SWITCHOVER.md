@@ -9,7 +9,7 @@
 - 主仓 `tests/cross_repo/workbenches-v1.json` 中 `verifier.commit` 已固定为本仓验收通过的 40 位 SHA。
 - 已为每个独立 `(capability, environment_id)` 实例准备 **3 个互不相同、≥32 字节纯 ASCII 可见字符的密钥**：
   - `PM_VERIFY_SUBMIT_TOKEN`（仅供主仓 Host / `verifier-shadow` 调用 `/v1/enqueue`、`/v1/enqueue-lean`、`/v1/status`、`/v1/stats` 与 `/v1/workers/unquarantine`）；
-  - `PM_VERIFY_WORKER_TOKEN`（仅供静态 `pm-worker` 调用 `/v1/capacity`、`/v1/resource-claim`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/renew` 与 `/v1/complete`；所有静态密钥不得以 `pmt_` 开头）；
+  - `PM_VERIFY_WORKER_TOKEN`（仅供静态 `pm-worker` 调用 `/v1/capacity`、`/v1/resource-claim`、`/v1/dispatch-ack`、`/v1/start`、`/v1/decline`、`/v1/claim`、`/v1/payload`、`/v1/renew` 与 `/v1/complete`；所有静态密钥不得以 `pmt_` 开头）；
   - `PM_VERIFY_RECEIPT_KEY`（用于服务端 HMAC-SHA256 签发回执与主仓端验签）。
 
 ## 2. 停服窗口操作步骤
