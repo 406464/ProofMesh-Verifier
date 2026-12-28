@@ -48,6 +48,7 @@ use tokio::{
 use tower::ServiceExt;
 
 mod capacity_keepalive;
+mod dispatch_ack;
 mod probe_diagnostics;
 mod queue_capacity;
 mod queue_index;
@@ -4163,6 +4164,7 @@ async fn sibling_pat_quarantine_blocks_all_worker_routes_and_durable_callback_re
     for (path, payload) in [
         ("/v1/claim", None),
         ("/v1/resource-claim", None),
+        ("/v1/dispatch-ack", None),
         ("/v1/capacity", Some(cap_body)),
         ("/v1/start", Some(lease_body.clone())),
         ("/v1/decline", Some(decline_body)),

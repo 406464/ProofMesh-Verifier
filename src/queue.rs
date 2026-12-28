@@ -15,6 +15,7 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
+mod ack;
 mod index;
 mod snapshot;
 
@@ -184,6 +185,9 @@ fn valid_requirements(request: &Request, modules: &BTreeSet<String>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResourceLease {
+    // Valid only on the live in-process snapshot. Never persist operation IDs.
+    #[serde(skip)]
+    ack: Option<[u8; 32]>,
     config_id: String,
     started: bool,
 }
@@ -716,50 +720,6 @@ impl QueueState {
         self.claim_filtered(worker_id, capabilities, now, lease_ttl, |job| {
             job.required_modules.is_empty() && job.resource_eligible(worker_id, None, now)
         })
-    }
-
-    /// Called inside the same store transaction as claim_filtered.
-    pub fn enable_resources(
-        &mut self,
-        lease: &ExecutionLease,
-        config_id: &str,
-    ) -> Result<(), QueueError> {
-        let job = self
-            .jobs
-            .get_mut(&lease.request_id)
-            .ok_or_else(|| QueueError::UnknownJob(lease.request_id.clone()))?;
-        if job.active_lease.as_ref() != Some(lease)
-            || job.resource.is_some()
-            || config_id.is_empty()
-        {
-            return Err(QueueError::StaleLease(lease.lease_id.clone()));
-        }
-        job.resource = Some(ResourceLease {
-            config_id: config_id.into(),
-            started: false,
-        });
-        Ok(())
-    }
-
-    pub fn start_execution(
-        &mut self,
-        request: &str,
-        lease: &str,
-        worker: &str,
-        now: u64,
-    ) -> Result<(), QueueError> {
-        self.check_clock(now)?;
-        let job = self
-            .jobs
-            .get_mut(request)
-            .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
-        let resource = job.active_resource(lease, worker, now)?;
-        if resource.started {
-            return Err(QueueError::StaleLease(lease.into()));
-        }
-        resource.started = true;
-        self.last_clock = now;
-        Ok(())
     }
 
     /// Return a pre-execution lease without spending an attempt or rolling back

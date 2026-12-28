@@ -4,6 +4,8 @@
 //! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
 mod capacity_keepalive;
+mod dispatch_ack;
+use dispatch_ack::post_lease_action;
 mod http_errors;
 mod lanes;
 mod modules;
@@ -1183,6 +1185,8 @@ pub(super) fn capability_matches(configured: &str, claimed: &str) -> bool {
 struct CapacityReply {
     protocol: u8,
     resource_decline: bool,
+    #[serde(default)]
+    dispatch_ack: bool,
     ttl_secs: u64,
 }
 
@@ -1478,51 +1482,6 @@ fn build_renew_client(base: &reqwest::Url) -> Result<Client, ServiceError> {
     build_http_client(base, Duration::from_secs(RENEW_HTTP_TIMEOUT_SECS))
 }
 
-fn post_lease_action(
-    client: &Client,
-    cfg: &ServiceConfig,
-    endpoint: &str,
-    lease: &ExecutionLease,
-    extra: serde_json::Value,
-    shutdown: &ShutdownControl,
-) -> Result<(), ServiceError> {
-    let url = cfg
-        .base
-        .join(endpoint)
-        .map_err(|_| ServiceError::Config("invalid lease endpoint"))?;
-    let mut body = json!({ "request_id": lease.request_id, "lease_id": lease.lease_id });
-    if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
-        dst.extend(src.clone());
-    }
-    let req = client.post(url).bearer_auth(&cfg.token).json(&body);
-    let expected_status = if endpoint == "v1/start" {
-        "started"
-    } else {
-        "declined"
-    };
-    match run_until_force_stop(shutdown, move || {
-        let response = req.send().map_err(|_| ServiceError::Transport)?;
-        if response.status().as_u16() == 409 {
-            return Err(ServiceError::LeaseLost);
-        }
-        let response = check_status(response)?;
-        if response.status().as_u16() != 200
-            || response
-                .json::<serde_json::Value>()
-                .ok()
-                .is_none_or(|v| v["status"] != expected_status)
-        {
-            return Err(ServiceError::Decode("lease transition"));
-        }
-        Ok(())
-    }) {
-        InterruptibleOp::Completed(result) => result,
-        InterruptibleOp::ForceStopped | InterruptibleOp::Disconnected => {
-            Err(ServiceError::Transport)
-        }
-    }
-}
-
 fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Duration>) -> Duration {
     override_interval.unwrap_or_else(|| {
         let ttl = lease.expires_at.saturating_sub(lease.acquired_at);
@@ -1722,6 +1681,7 @@ fn handle_pre_start_drain(
         lease,
         json!({ "reason": "temporary" }),
         shutdown,
+        None,
     ) {
         Ok(()) => {
             eprintln!(
@@ -2218,7 +2178,10 @@ fn tick_with_retry(
     if wait_enabled {
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
     }
-    let claim_req = retry.request(claim.bearer_auth(&cfg.token))?;
+    let (claim_req, lookup) = dispatch_ack::prepare_claim(
+        retry.request(claim.bearer_auth(&cfg.token))?,
+        capacity_reply.dispatch_ack,
+    )?;
     let claim_result = if wait_enabled {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -2280,6 +2243,8 @@ fn tick_with_retry(
             InterruptibleOp::Disconnected => Err(ServiceError::Transport),
         }
     };
+    let claim_result =
+        dispatch_ack::recover_claim(claim_result, lookup, client, cfg, shutdown, retry);
     let claim_response = match claim_result {
         Ok(claim) => claim,
         Err(ServiceError::Transport | ServiceError::Disconnected)
@@ -2500,6 +2465,7 @@ fn tick_with_retry(
             &lease,
             json!({ "reason": reason }),
             shutdown,
+            None,
         ) {
             if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
                 && shutdown.phase() != ShutdownPhase::Running
@@ -2536,7 +2502,15 @@ fn tick_with_retry(
             return Ok(outcome);
         }
     }
-    if let Err(err) = post_lease_action(client, cfg, "v1/start", &lease, json!({}), shutdown) {
+    if let Err(err) = post_lease_action(
+        client,
+        cfg,
+        "v1/start",
+        &lease,
+        json!({}),
+        shutdown,
+        capacity_reply.dispatch_ack.then_some(&control),
+    ) {
         // NEVER call v1/decline after attempting v1/start: on transport ambiguity
         // the server may have already transitioned started = true.
         stop_job_background(&control, &mut renewer, &mut keepalive);

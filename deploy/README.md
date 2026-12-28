@@ -41,7 +41,7 @@ All configured static secrets (`PM_VERIFY_SUBMIT_TOKEN`, `PM_VERIFY_RECEIPT_KEY`
 
 ## Reverse proxy boundary
 
-Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 12 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/dispatch-ack`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 13 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
 
 Configure the reverse proxy with a `64 KiB` request body limit on the Worker surface and an upstream read timeout of `>= 60s` (exceeding the `25s` long-poll window and `40s` server connection timeout). Ensure `LimitNOFILE=16384` (configured in `deploy/pm-verifier-server.service`) so `PM_VERIFY_MAX_CONNECTIONS` is not clamped by the default `1024` FD limit.
 
@@ -56,9 +56,9 @@ Configure the reverse proxy with a `64 KiB` request body limit on the Worker sur
 ## Resource protocol v1
 
 Deploy the Server and update the proxy first. Keep each Worker's capacity,
-claim, payload, start, decline, renew and complete calls on the same Server.
-One capacity report authorizes a single resource claim, including its long
-poll. Refresh before each claim. A new report invalidates older waiting polls.
+claim, dispatch acknowledgement, payload, start, decline, renew and complete
+calls on the same Server. Report capacity before each claim. A change to
+capacity, slot count or configuration invalidates older waiting polls.
 Capacity, drafts and synthetic challenges are in memory. Give each process a
 distinct Worker identity and partition its cgroup or assign a separate budget.
 See [budget sizing and Personal mode](../docs/RESOURCE_BUDGET.md).
@@ -67,19 +67,42 @@ See [budget sizing and Personal mode](../docs/RESOURCE_BUDGET.md).
 | --- | --- | --- |
 | Previous | Updated | Existing `/v1/claim`, payload, renew and complete remain available. |
 | Updated | Updated | Negotiate capacity before claiming, then start or return the lease. |
-| Updated | Previous or partial proxy | No claim. Upgrade the Server and proxy together. A legacy challenge timeout can clear readiness. |
+| Updated | Capacity v1 without `dispatch_ack` | Normal resource claims. Lost claim or start responses may need lease expiry. |
+| Updated | No capacity v1 support | No claim. Upgrade the Server and proxy together. A legacy challenge timeout can clear readiness. |
 | Personal | External Host | Existing heartbeat, Host confirmation and draft lease protocol. Native decline is unavailable on that API. |
 
 All operations below use Worker bearer authentication. Identity comes from
 the token. The Worker reports even while paused. A report expires after 90 s
-and cannot authorize another resource claim until refreshed.
+and must then be refreshed before the next resource claim.
 
 | POST path | JSON request | Success |
 | --- | --- | --- |
-| `/v1/capacity` | `{"protocol":1,"available_slots":1,"reason":"ready","config_id":"<configuration fingerprint>","mathlib":true}` | `{"protocol":1,"resource_decline":true,"ttl_secs":90}` |
+| `/v1/capacity` | `{"protocol":1,"available_slots":1,"reason":"ready","config_id":"<configuration fingerprint>","mathlib":true}` | `{"protocol":1,"resource_decline":true,"ttl_secs":90,"dispatch_ack":true}` |
 | `/v1/resource-claim` | Same headers and long polling as legacy claim | Bound request and lease or `null` |
+| `/v1/dispatch-ack` | No body. Original claim ID and scope headers | Live unstarted binding or `null`. Never schedules work. |
 | `/v1/start` | `{"request_id":"…","lease_id":"…"}` | Execution boundary acknowledged |
 | `/v1/decline` | Same binding with `"reason":"temporary"` or `"reason":"permanent"` | Returned before execution, no verdict |
+
+When capacity advertises `dispatch_ack: true`, preserve the single
+`X-PM-Dispatch-Id` header on claim, lookup and start. Use a fresh random 128-bit
+ID in lowercase hexadecimal per operation. Keep each ID local to its slot.
+Never log the IDs or configure general proxy retries of POSTs.
+
+- If a resource claim loses its response, query `/v1/dispatch-ack` with the
+  original ID and worker, capability, environment and module headers. This
+  read-only lookup cannot consume another slot, renew the lease or advance a
+  challenge. The original worker identity and capacity generation must match.
+- Start uses a separate ID. A retry of the same start may return `started`
+  only while that exact lease is live. A different ID or a legacy second
+  start still gets 409. Never execute on a conflict or decline an ambiguous
+  start. The Worker bounds fast retries of connection resets, truncated
+  transfers and 502–504 responses to a single 4.5 s window per operation.
+  Draining, authentication failure and server retry instructions take priority.
+- These keys live only on the active in-memory lease. A server restart,
+  replacement of the trusted queue snapshot by another process, a missing
+  route or an exhausted recovery window can leave a lease awaiting normal
+  expiry. The queue file format is unchanged. Upgrade the proxy, then the
+  Server, then Workers. Keep Workers on one Server throughout a lease.
 
 Decline retries must reuse the binding. A stale lease cannot return a later
 attempt. Temporary declines back off for that Worker and request. Permanent
