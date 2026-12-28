@@ -15,7 +15,9 @@
 //!   `u64::checked_add(1)` for `epoch`/`lease_seq` prevent rollback, wrap, and
 //!   lease-collision bugs.
 
+mod ack;
 mod index;
+mod retention;
 mod snapshot;
 
 use crate::fs_util::create_private_dir_all;
@@ -184,6 +186,9 @@ fn valid_requirements(request: &Request, modules: &BTreeSet<String>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResourceLease {
+    // Valid only on the live in-process snapshot. Never persist operation IDs.
+    #[serde(skip)]
+    ack: Option<[u8; 32]>,
     config_id: String,
     started: bool,
 }
@@ -216,6 +221,16 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    fn settled_at(&self) -> Option<u64> {
+        match self.state {
+            JobState::Queued | JobState::Leased => None,
+            JobState::Completed | JobState::Exhausted => Some(
+                self.dispatch_timeout_at()
+                    .unwrap_or_else(|| self.attempt_history.last().map_or(0, |a| a.recorded_at)),
+            ),
+        }
+    }
+
     pub fn resource_config_id(&self) -> Option<&str> {
         self.resource.as_ref().map(|lease| lease.config_id.as_str())
     }
@@ -718,50 +733,6 @@ impl QueueState {
         })
     }
 
-    /// Called inside the same store transaction as claim_filtered.
-    pub fn enable_resources(
-        &mut self,
-        lease: &ExecutionLease,
-        config_id: &str,
-    ) -> Result<(), QueueError> {
-        let job = self
-            .jobs
-            .get_mut(&lease.request_id)
-            .ok_or_else(|| QueueError::UnknownJob(lease.request_id.clone()))?;
-        if job.active_lease.as_ref() != Some(lease)
-            || job.resource.is_some()
-            || config_id.is_empty()
-        {
-            return Err(QueueError::StaleLease(lease.lease_id.clone()));
-        }
-        job.resource = Some(ResourceLease {
-            config_id: config_id.into(),
-            started: false,
-        });
-        Ok(())
-    }
-
-    pub fn start_execution(
-        &mut self,
-        request: &str,
-        lease: &str,
-        worker: &str,
-        now: u64,
-    ) -> Result<(), QueueError> {
-        self.check_clock(now)?;
-        let job = self
-            .jobs
-            .get_mut(request)
-            .ok_or_else(|| QueueError::StaleLease(lease.into()))?;
-        let resource = job.active_resource(lease, worker, now)?;
-        if resource.started {
-            return Err(QueueError::StaleLease(lease.into()));
-        }
-        resource.started = true;
-        self.last_clock = now;
-        Ok(())
-    }
-
     /// Return a pre-execution lease without spending an attempt or rolling back
     /// lease/epoch watermarks. A replay never touches the current lease.
     pub fn decline_resources(
@@ -1019,42 +990,6 @@ impl QueueState {
             receipt: self.receipts.get(request_id).cloned(),
             dispatch_timeout_at: job.dispatch_timeout_at(),
         })
-    }
-
-    /// Keep settled jobs for the full `retention_secs` after their last attempt.
-    /// The Host does not acknowledge consumption, so a full queue must refuse new
-    /// work before evicting unexpired results. With time expiry disabled (zero),
-    /// keep the latest `max_retained` settled jobs. Return IDs for sidecar cleanup.
-    pub fn prune_completed(
-        &mut self,
-        now: u64,
-        retention_secs: u64,
-        max_retained: usize,
-    ) -> Vec<String> {
-        let mut candidates: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|job| matches!(job.state, JobState::Completed | JobState::Exhausted))
-            .filter_map(|job| {
-                let finished_at = job
-                    .dispatch_timeout_at()
-                    .unwrap_or_else(|| job.attempt_history.last().map_or(0, |a| a.recorded_at));
-                (now.saturating_sub(finished_at) >= retention_secs)
-                    .then(|| (finished_at, job.enqueue_seq, job.request.request_id.clone()))
-            })
-            .collect();
-        candidates.sort_unstable();
-        if retention_secs == 0 {
-            candidates.truncate(candidates.len().saturating_sub(max_retained));
-        }
-
-        let mut pruned = Vec::with_capacity(candidates.len());
-        for (_, _, request_id) in candidates {
-            self.jobs.remove(&request_id);
-            self.receipts.remove(&request_id);
-            pruned.push(request_id);
-        }
-        pruned
     }
 }
 

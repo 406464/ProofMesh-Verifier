@@ -758,6 +758,8 @@ version = "4.2.1"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
+ "httpdate",
+ "hyper",
  "libc",
  "pm-executor",
  "pm-verifier-contract",
@@ -766,6 +768,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
 ]
 

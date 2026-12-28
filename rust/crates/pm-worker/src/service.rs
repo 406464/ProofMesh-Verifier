@@ -4,10 +4,13 @@
 //! Lean lanes consume data-only payloads and ignore any same-host plans.
 //! Periodic `/v1/renew` keeps leases alive during long Lean or Runner jobs.
 mod capacity_keepalive;
+mod dispatch_ack;
+use dispatch_ack::post_lease_action;
 mod http_errors;
 mod lanes;
 mod modules;
 mod plan;
+mod retry;
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +33,7 @@ use self::plan::{
     MAX_RUNNER_OUTPUT_BYTES, MAX_RUNNER_TIMEOUT_SECS, MIN_LEAN_MEMORY_MB, MIN_LEAN_THREADS,
     RUNNER_MIN_RESERVATION_BYTES, RUNNER_VM_HEADROOM_BYTES,
 };
+use self::retry::{transport_error, Retry};
 use pm_executor::capacity::{
     AdmissionError, MemoryPressure, MemorySample, ReservationLedger, ResourceBudget, ResourceNeed,
 };
@@ -61,7 +65,6 @@ const MIN_POLL_MS: u64 = 50;
 const MAX_POLL_MS: u64 = 60_000;
 const DEFAULT_WAIT_SECS: u64 = 20;
 const MAX_WAIT_SECS: u64 = 25;
-const MAX_BACKOFF_SECS: u64 = 30;
 const MAX_RENEW_SECS: u64 = 60;
 const DEFAULT_RUNNER_MAX_MEM_BYTES: u64 = 4 << 30;
 const MIN_RUNNER_MAX_MEM_BYTES: u64 = 64 << 20;
@@ -205,6 +208,8 @@ pub enum ServiceError {
     Unavailable(&'static str),
     Signal,
     Transport,
+    Disconnected,
+    RetryAfter(u16, Duration),
     Unauthorized,
     HttpStatus(u16),
     ProbeFailed { cooldown_secs: Option<u64> },
@@ -222,6 +227,14 @@ impl fmt::Display for ServiceError {
                 f,
                 "verifier service error: failed to install signal handler"
             ),
+            Self::RetryAfter(code, delay) => write!(
+                f,
+                "verifier service error: HTTP {code}, retry after {delay:?}"
+            ),
+            Self::Disconnected => write!(
+                f,
+                "verifier service error: connection refused, reset or truncated"
+            ),
             Self::Transport => write!(f, "verifier service error: transport failure"),
             Self::Unauthorized => write!(f, "verifier service error: authentication rejected"),
             Self::HttpStatus(code) => write!(f, "verifier service error: HTTP status {code}"),
@@ -237,7 +250,13 @@ impl std::error::Error for ServiceError {}
 
 impl ServiceError {
     fn is_transient(&self) -> bool {
-        matches!(self, Self::Transport | Self::HttpStatus(429 | 500..=599))
+        matches!(
+            self,
+            Self::Transport
+                | Self::Disconnected
+                | Self::RetryAfter(..)
+                | Self::HttpStatus(429 | 500..=599)
+        )
     }
 }
 
@@ -1166,6 +1185,8 @@ pub(super) fn capability_matches(configured: &str, claimed: &str) -> bool {
 struct CapacityReply {
     protocol: u8,
     resource_decline: bool,
+    #[serde(default)]
+    dispatch_ack: bool,
     ttl_secs: u64,
 }
 
@@ -1448,6 +1469,7 @@ fn is_loopback_url(url: &reqwest::Url) -> bool {
 
 fn build_http_client(base: &reqwest::Url, timeout: Duration) -> Result<Client, ServiceError> {
     let mut builder = Client::builder()
+        .retry(reqwest::retry::never())
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     if is_loopback_url(base) {
@@ -1458,51 +1480,6 @@ fn build_http_client(base: &reqwest::Url, timeout: Duration) -> Result<Client, S
 
 fn build_renew_client(base: &reqwest::Url) -> Result<Client, ServiceError> {
     build_http_client(base, Duration::from_secs(RENEW_HTTP_TIMEOUT_SECS))
-}
-
-fn post_lease_action(
-    client: &Client,
-    cfg: &ServiceConfig,
-    endpoint: &str,
-    lease: &ExecutionLease,
-    extra: serde_json::Value,
-    shutdown: &ShutdownControl,
-) -> Result<(), ServiceError> {
-    let url = cfg
-        .base
-        .join(endpoint)
-        .map_err(|_| ServiceError::Config("invalid lease endpoint"))?;
-    let mut body = json!({ "request_id": lease.request_id, "lease_id": lease.lease_id });
-    if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
-        dst.extend(src.clone());
-    }
-    let req = client.post(url).bearer_auth(&cfg.token).json(&body);
-    let expected_status = if endpoint == "v1/start" {
-        "started"
-    } else {
-        "declined"
-    };
-    match run_until_force_stop(shutdown, move || {
-        let response = req.send().map_err(|_| ServiceError::Transport)?;
-        if response.status().as_u16() == 409 {
-            return Err(ServiceError::LeaseLost);
-        }
-        let response = check_status(response)?;
-        if response.status().as_u16() != 200
-            || response
-                .json::<serde_json::Value>()
-                .ok()
-                .is_none_or(|v| v["status"] != expected_status)
-        {
-            return Err(ServiceError::Decode("lease transition"));
-        }
-        Ok(())
-    }) {
-        InterruptibleOp::Completed(result) => result,
-        InterruptibleOp::ForceStopped | InterruptibleOp::Disconnected => {
-            Err(ServiceError::Transport)
-        }
-    }
 }
 
 fn compute_renew_interval(lease: &ExecutionLease, override_interval: Option<Duration>) -> Duration {
@@ -1569,7 +1546,8 @@ fn spawn_lease_renewer(
     let (exit_tx, exit_rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let _exit_signal = ExitSignal(exit_tx);
-        let mut next_renew = Instant::now() + interval;
+        let mut retry = Retry::default();
+        let mut next_renew = Some(Instant::now() + interval);
         while !done.load(Ordering::Acquire) {
             // During bounded drain (Draining { .. }), keep renewing the active lease.
             // Only ForceStop (2nd SIGTERM, SIGINT, or drain timeout) cancels execution.
@@ -1577,26 +1555,19 @@ fn spawn_lease_renewer(
                 cancel.store(true, Ordering::Release);
                 break;
             }
-            if Instant::now() >= next_renew {
+            if next_renew.is_some_and(|due| Instant::now() >= due) {
                 let req = client
                     .post(renew_url.clone())
                     .bearer_auth(&token)
                     .json(&json!({ "request_id": request_id, "lease_id": lease_id }));
-                enum RenewOutcome {
-                    Renewed(bool),
-                    Unauthorized,
-                    Lost,
-                    Transient,
-                }
+                let req = retry.request(req);
                 let req_lease_id = lease_id.clone();
                 let req_request_id = request_id.clone();
                 let req_worker_id = worker_id.clone();
                 #[cfg(test)]
                 let body_started = shutdown.renew_body_started.clone();
                 let outcome = match run_until_force_stop(&shutdown, move || {
-                    let Ok(resp) = req.send() else {
-                        return RenewOutcome::Transient;
-                    };
+                    let resp = req?.send().map_err(transport_error)?;
                     let code = resp.status().as_u16();
                     if resp.status().is_success() {
                         #[cfg(test)]
@@ -1611,21 +1582,22 @@ fn spawn_lease_renewer(
                             }
                             resp
                         };
-                        let valid = resp.json::<ExecutionLease>().ok().is_some_and(|renewed| {
-                            renewed.validate().is_ok()
-                                && renewed.lease_id == req_lease_id
-                                && renewed.request_id == req_request_id
-                                && renewed.worker_id == req_worker_id
-                                && renewed.epoch == epoch
-                                && renewed.attempt == attempt
-                        });
-                        RenewOutcome::Renewed(valid)
+                        let renewed = resp
+                            .json::<ExecutionLease>()
+                            .map_err(|err| retry::decode_error(err, ServiceError::LeaseLost))?;
+                        let valid = renewed.validate().is_ok()
+                            && renewed.lease_id == req_lease_id
+                            && renewed.request_id == req_request_id
+                            && renewed.worker_id == req_worker_id
+                            && renewed.epoch == epoch
+                            && renewed.attempt == attempt;
+                        valid.then_some(()).ok_or(ServiceError::LeaseLost)
                     } else if matches!(code, 401 | 403) {
-                        RenewOutcome::Unauthorized
+                        Err(ServiceError::Unauthorized)
                     } else if matches!(code, 404 | 409) {
-                        RenewOutcome::Lost
+                        Err(ServiceError::LeaseLost)
                     } else {
-                        RenewOutcome::Transient
+                        Err(retry::status_error(&resp))
                     }
                 }) {
                     InterruptibleOp::ForceStopped => {
@@ -1633,28 +1605,20 @@ fn spawn_lease_renewer(
                         break;
                     }
                     InterruptibleOp::Completed(outcome) => outcome,
-                    InterruptibleOp::Disconnected => RenewOutcome::Transient,
+                    InterruptibleOp::Disconnected => Err(ServiceError::Transport),
                 };
                 let mut retry_delay = interval;
                 match outcome {
-                    RenewOutcome::Renewed(valid) => {
-                        if !valid {
-                            if completing.load(Ordering::Acquire) {
-                                state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
-                            } else {
-                                state.store(RENEW_LOST, Ordering::Release);
-                                cancel.store(true, Ordering::Release);
-                            }
-                            break;
-                        }
+                    Ok(()) => {
+                        retry = Retry::default();
                         touch_heartbeat(&heartbeat_file);
                     }
-                    RenewOutcome::Unauthorized => {
+                    Err(ServiceError::Unauthorized) => {
                         state.store(RENEW_UNAUTHORIZED, Ordering::Release);
                         cancel.store(true, Ordering::Release);
                         break;
                     }
-                    RenewOutcome::Lost => {
+                    Err(ServiceError::LeaseLost) => {
                         if completing.load(Ordering::Acquire) {
                             // A concurrent POST /v1/complete may have already consumed the lease.
                             state.store(RENEW_CONFLICT_DURING_COMPLETE, Ordering::Release);
@@ -1664,12 +1628,17 @@ fn spawn_lease_renewer(
                         }
                         break;
                     }
-                    RenewOutcome::Transient => {
-                        eprintln!("verifier service warning: transient lease renewal failure");
-                        retry_delay = interval.min(Duration::from_secs(RENEW_RETRY_CAP_SECS));
+                    Err(err) => {
+                        eprintln!("verifier service warning: renewal failed ({err})");
+                        retry_delay = if err.is_transient() {
+                            retry.delay(&err, Duration::from_secs(RENEW_RETRY_CAP_SECS))
+                        } else {
+                            retry = Retry::default();
+                            interval.max(Duration::from_secs(1))
+                        };
                     }
                 }
-                next_renew = Instant::now() + retry_delay;
+                next_renew = Instant::now().checked_add(retry_delay);
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -1712,6 +1681,7 @@ fn handle_pre_start_drain(
         lease,
         json!({ "reason": "temporary" }),
         shutdown,
+        None,
     ) {
         Ok(()) => {
             eprintln!(
@@ -1826,7 +1796,7 @@ fn fetch_remote_lean_payload(
             401 | 403 => return RemotePayloadRaw::Error(ServiceError::Unauthorized),
             409 => return RemotePayloadRaw::Error(ServiceError::LeaseLost),
             404 => return RemotePayloadRaw::MissingOrInvalid,
-            code => return RemotePayloadRaw::Error(ServiceError::HttpStatus(code)),
+            _ => return RemotePayloadRaw::Error(retry::status_error(&resp)),
         }
         let mut raw = Vec::new();
         if resp
@@ -1894,7 +1864,7 @@ fn fetch_remote_runner_payload(
             401 | 403 => return RemoteRunnerRaw::Error(ServiceError::Unauthorized),
             409 => return RemoteRunnerRaw::Error(ServiceError::LeaseLost),
             404 => return RemoteRunnerRaw::MissingOrInvalid,
-            code => return RemoteRunnerRaw::Error(ServiceError::HttpStatus(code)),
+            _ => return RemoteRunnerRaw::Error(retry::status_error(&resp)),
         }
         let mut raw = Vec::new();
         if resp
@@ -1932,7 +1902,7 @@ fn fetch_remote_runner_payload(
 fn execute_claim_request(
     claim_req: reqwest::blocking::RequestBuilder,
 ) -> Result<ClaimResponse, ServiceError> {
-    let claim_resp = claim_req.send().map_err(|_| ServiceError::Transport)?;
+    let claim_resp = claim_req.send().map_err(transport_error)?;
     match claim_resp.status().as_u16() {
         409 => return Ok(ClaimResponse::CapacityPaused),
         422 => {
@@ -1945,7 +1915,7 @@ fn execute_claim_request(
     let claim_resp = check_status(claim_resp)?;
     match claim_resp
         .json::<Option<Claim>>()
-        .map_err(|_| ServiceError::Decode("claim"))?
+        .map_err(|err| retry::decode_error(err, ServiceError::Decode("claim")))?
     {
         Some(claim) => Ok(ClaimResponse::Claimed(Box::new(claim))),
         None => Ok(ClaimResponse::Empty),
@@ -1959,6 +1929,24 @@ fn tick(
     shutdown: &ShutdownControl,
     long_poll: bool,
 ) -> Result<TickOutcome, ServiceError> {
+    tick_with_retry(
+        client,
+        renew_client,
+        cfg,
+        shutdown,
+        long_poll,
+        &mut Retry::default(),
+    )
+}
+
+fn tick_with_retry(
+    client: &Client,
+    renew_client: &Client,
+    cfg: &ServiceConfig,
+    shutdown: &ShutdownControl,
+    long_poll: bool,
+    retry: &mut Retry,
+) -> Result<TickOutcome, ServiceError> {
     // Re-sample after compilation, but probe at most once per tick.
     let mut measured = false;
     let (mut reservation, budget, minimum) = loop {
@@ -1969,7 +1957,7 @@ fn tick(
             Ok(sample) => sample,
             Err(reason) => {
                 eprintln!("verifier service paused: {reason}");
-                if announce_capacity(client, cfg, 0, reason, shutdown)?.is_none() {
+                if announce_capacity(client, cfg, 0, reason, shutdown, retry)?.is_none() {
                     return Ok(TickOutcome::Stopped);
                 }
                 return Ok(TickOutcome::Paused);
@@ -1984,6 +1972,7 @@ fn tick(
                     0,
                     "configured threads exceed CPU budget",
                     shutdown,
+                    retry,
                 )?
                 .is_none()
                 {
@@ -2023,6 +2012,7 @@ fn tick(
                 0,
                 "configured minimum exceeds static budget",
                 shutdown,
+                retry,
             )?
             .is_none()
             {
@@ -2044,6 +2034,7 @@ fn tick(
                     available_slots,
                     &format!("local resource reservation unavailable: {err:?}"),
                     shutdown,
+                    retry,
                 )?
                 .is_none()
                 {
@@ -2093,6 +2084,7 @@ fn tick(
                             active_announced_slots(cfg),
                             &format!("local resource reservation unavailable: {err:?}"),
                             shutdown,
+                            retry,
                         )?
                         .is_none()
                         {
@@ -2134,6 +2126,7 @@ fn tick(
         cfg.ledger.budget().slots.min(64) as u8,
         "ready",
         shutdown,
+        retry,
     )?
     else {
         return Ok(TickOutcome::Stopped);
@@ -2180,11 +2173,15 @@ fn tick(
     if let Some(name) = cfg.display_name_header.lock().unwrap().as_ref() {
         claim = claim.header("x-pm-display-name-hex", name);
     }
-    let wait_enabled = long_poll && cfg.wait_secs > 0;
+    // Recovery polls must not occupy the remaining window with a 20s wait.
+    let wait_enabled = long_poll && cfg.wait_secs > 0 && !retry.is_fast();
     if wait_enabled {
         claim = claim.header("x-pm-wait-secs", cfg.wait_secs.to_string());
     }
-    let claim_req = claim.bearer_auth(&cfg.token);
+    let (claim_req, lookup) = dispatch_ack::prepare_claim(
+        retry.request(claim.bearer_auth(&cfg.token))?,
+        capacity_reply.dispatch_ack,
+    )?;
     let claim_result = if wait_enabled {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
@@ -2246,9 +2243,13 @@ fn tick(
             InterruptibleOp::Disconnected => Err(ServiceError::Transport),
         }
     };
+    let claim_result =
+        dispatch_ack::recover_claim(claim_result, lookup, client, cfg, shutdown, retry);
     let claim_response = match claim_result {
         Ok(claim) => claim,
-        Err(ServiceError::Transport) if shutdown.phase() != ShutdownPhase::Running => {
+        Err(ServiceError::Transport | ServiceError::Disconnected)
+            if shutdown.phase() != ShutdownPhase::Running =>
+        {
             eprintln!(
                 "verifier service: claim HTTP outcome unknown during drain; letting lease protocol reclaim if assigned"
             );
@@ -2464,6 +2465,7 @@ fn tick(
             &lease,
             json!({ "reason": reason }),
             shutdown,
+            None,
         ) {
             if !matches!(err, ServiceError::Unauthorized | ServiceError::Config(_))
                 && shutdown.phase() != ShutdownPhase::Running
@@ -2473,7 +2475,16 @@ fn tick(
             return Err(err);
         }
         drop(reservation);
-        if announce_capacity(client, cfg, active_announced_slots(cfg), why, shutdown)?.is_none() {
+        if announce_capacity(
+            client,
+            cfg,
+            active_announced_slots(cfg),
+            why,
+            shutdown,
+            retry,
+        )?
+        .is_none()
+        {
             return Ok(TickOutcome::Stopped);
         }
         if static_error && !long_poll {
@@ -2491,7 +2502,15 @@ fn tick(
             return Ok(outcome);
         }
     }
-    if let Err(err) = post_lease_action(client, cfg, "v1/start", &lease, json!({}), shutdown) {
+    if let Err(err) = post_lease_action(
+        client,
+        cfg,
+        "v1/start",
+        &lease,
+        json!({}),
+        shutdown,
+        capacity_reply.dispatch_ack.then_some(&control),
+    ) {
         // NEVER call v1/decline after attempting v1/start: on transport ambiguity
         // the server may have already transitioned started = true.
         stop_job_background(&control, &mut renewer, &mut keepalive);
@@ -2506,6 +2525,8 @@ fn tick(
         }
         return Err(err);
     }
+    // A started job can run for minutes. Its completion is a new operation.
+    *retry = Retry::default();
     // Dispatch is synchronous through process-group termination and wait.
     // No task RSS is attributed from a shared cgroup sample.
     let declared = matches!(&plan, Some(Plan::Lean(p)) if !p.required_modules.is_empty());
@@ -2581,50 +2602,9 @@ fn tick(
     {
         complete_req = complete_req.header("x-pm-module-fault", "none");
     }
-    enum CompleteOutcome {
-        Processed,
-        LeaseLost,
-        HttpError(ServiceError),
-        TransportError,
-    }
-    let complete_outcome = run_until_force_stop(shutdown, move || {
-        let Ok(resp) = complete_req.send() else {
-            return CompleteOutcome::TransportError;
-        };
-        if resp.status().is_success() {
-            CompleteOutcome::Processed
-        } else if resp.status().as_u16() == 409 {
-            CompleteOutcome::LeaseLost
-        } else {
-            CompleteOutcome::HttpError(classify_complete_error(resp, &complete_summary))
-        }
-    });
+    let outcome = retry::submit_completion(complete_req, complete_summary, &control, retry);
     stop_job_background(&control, &mut renewer, &mut keepalive);
-
-    match complete_outcome {
-        InterruptibleOp::ForceStopped => {
-            eprintln!(
-                "verifier service warning: complete HTTP wait interrupted by drain deadline or force stop for request_id={} lease_id={}; completion outcome unknown, letting lease protocol reconcile",
-                lease.request_id, lease.lease_id
-            );
-            Ok(TickOutcome::Stopped)
-        }
-        InterruptibleOp::Completed(CompleteOutcome::Processed) => Ok(TickOutcome::Processed),
-        InterruptibleOp::Completed(CompleteOutcome::LeaseLost) => Err(ServiceError::LeaseLost),
-        InterruptibleOp::Completed(CompleteOutcome::HttpError(err)) => Err(err),
-        InterruptibleOp::Completed(CompleteOutcome::TransportError)
-        | InterruptibleOp::Disconnected => {
-            eprintln!(
-                "verifier service warning: complete HTTP outcome unknown for request_id={} lease_id={}; letting lease protocol reconcile",
-                lease.request_id, lease.lease_id
-            );
-            if shutdown.phase() != ShutdownPhase::Running {
-                Ok(TickOutcome::Stopped)
-            } else {
-                Err(ServiceError::Transport)
-            }
-        }
-    }
+    outcome
 }
 
 fn install_signal_handlers() -> Result<(), ServiceError> {
@@ -2671,22 +2651,23 @@ fn run_loop(
             let client = client.clone();
             let renew_client = renew_client.clone();
             handles.push(scope.spawn(move || {
-                let mut backoff = cfg.poll_interval;
+                let mut retry = Retry::default();
                 while shutdown.phase() == ShutdownPhase::Running {
                     touch_heartbeat(&cfg.heartbeat_file);
                     let tick_started = Instant::now();
-                    match tick(&client, &renew_client, cfg, shutdown, true) {
+                    match tick_with_retry(&client, &renew_client, cfg, shutdown, true, &mut retry) {
                         Ok(TickOutcome::Processed) => {
-                            backoff = cfg.poll_interval;
+                            retry = Retry::default();
                         }
                         Ok(TickOutcome::Idle) => {
-                            backoff = cfg.poll_interval;
+                            retry = Retry::default();
                             if cfg.wait_secs == 0 || tick_started.elapsed() < cfg.poll_interval {
                                 sleep_interruptible(cfg.poll_interval, shutdown);
                             }
                         }
                         Ok(TickOutcome::Stopped) => break,
                         Ok(TickOutcome::Paused) => {
+                            retry = Retry::default();
                             touch_heartbeat(&cfg.heartbeat_file);
                             sleep_interruptible(
                                 cfg.poll_interval.max(Duration::from_secs(1)),
@@ -2698,22 +2679,24 @@ fn run_loop(
                             if shutdown.phase() != ShutdownPhase::Running {
                                 break;
                             }
-                            backoff = cfg.poll_interval;
+                            retry = Retry::default();
+                            // A stale lease is terminal. Avoid a hot claim/conflict loop.
+                            sleep_interruptible(Duration::from_secs(1), shutdown);
                         }
                         Err(ServiceError::ProbeFailed { cooldown_secs }) => {
                             if shutdown.phase() != ShutdownPhase::Running {
                                 break;
                             }
                             sleep_probe_cooldown(cooldown_secs, &cfg.heartbeat_file, shutdown);
-                            backoff = cfg.poll_interval;
+                            retry = Retry::default();
                         }
                         Err(err) if err.is_transient() => {
                             eprintln!("{err}");
                             if shutdown.phase() != ShutdownPhase::Running {
                                 break;
                             }
-                            sleep_interruptible(backoff, shutdown);
-                            backoff = (backoff * 2).min(Duration::from_secs(MAX_BACKOFF_SECS));
+                            let delay = retry.delay(&err, retry::MAX_BACKOFF);
+                            http_errors::sleep_with_heartbeat(delay, &cfg.heartbeat_file, shutdown);
                         }
                         Err(err) => return Err(err),
                     }

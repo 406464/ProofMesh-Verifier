@@ -626,7 +626,7 @@ fn out_of_order_keepalive_reuses_snapshot_seq_behind_newer_zero_announcement() {
 
     let client = loopback_test_client(Duration::from_secs(5));
     let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
-    let reply = announce_capacity(&client, &cfg, 2, "ready", &shutdown)
+    let reply = announce_capacity(&client, &cfg, 2, "ready", &shutdown, &Default::default())
         .unwrap()
         .unwrap();
     assert_eq!(reply.ttl_secs, 1);
@@ -642,9 +642,10 @@ fn out_of_order_keepalive_reuses_snapshot_seq_behind_newer_zero_announcement() {
     ka_inflight_rx
         .recv_timeout(Duration::from_secs(3))
         .expect("keepalive should enter flight");
-    let zero_reply = announce_capacity(&client, &cfg, 0, "draining", &shutdown)
-        .unwrap()
-        .unwrap();
+    let zero_reply =
+        announce_capacity(&client, &cfg, 0, "draining", &shutdown, &Default::default())
+            .unwrap()
+            .unwrap();
     assert_eq!(zero_reply.ttl_secs, 1);
     assert_eq!(ka_thread.join().unwrap(), KeepaliveStep::Continue);
     assert!(
@@ -652,9 +653,16 @@ fn out_of_order_keepalive_reuses_snapshot_seq_behind_newer_zero_announcement() {
         "late keepalive response must never resurrect cleared positive snapshot"
     );
 
-    let restart_reply = announce_capacity(&client, &restarted_cfg, 2, "ready", &shutdown)
-        .unwrap()
-        .unwrap();
+    let restart_reply = announce_capacity(
+        &client,
+        &restarted_cfg,
+        2,
+        "ready",
+        &shutdown,
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(restart_reply.ttl_secs, 1);
 
     let (init_hdr, ka_hdr, zero_hdr, restart_hdr) = join_test_http(server);
@@ -729,7 +737,7 @@ fn draining_during_in_flight_keepalive_error_or_disconnect_reasserts_zero_slots_
 
         let client = loopback_test_client(Duration::from_secs(5));
         let shutdown = ShutdownControl::new(Duration::from_secs(30), false);
-        announce_capacity(&client, &cfg, 1, "ready", &shutdown)
+        announce_capacity(&client, &cfg, 1, "ready", &shutdown, &Default::default())
             .unwrap()
             .unwrap();
         let mut ka_loop = CapacityKeepaliveLoop::new(CapacityKeepalive::from_cfg(&cfg, 1).unwrap());

@@ -28,7 +28,8 @@ PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 # Optional tuning:
 # PM_VERIFY_LEASE_TTL_SECS=120         # range [5, 3600]
 # PM_VERIFY_MAX_QUEUE_WAIT_SECS=86400  # time from enqueue to last allowed dispatch, 1s to 365d
-# PM_VERIFY_RETENTION_SECS=86400       # minimum settled-job retention (max 365d, 0 keeps latest 3072 settled jobs)
+# PM_VERIFY_RETENTION_SECS=86400       # settled-job TTL (max 365d, 0 keeps latest 3072, subject to capacity)
+# PM_VERIFY_MIN_QUERY_GRACE_SECS=300   # 1..3600 seconds, at most the nonzero TTL
 # PM_VERIFY_ALLOW_NON_LOOPBACK=0       # set 1 only behind TLS proxy
 # Optional worker connection cap (128..=8192, default 2560; clamped to RLIMIT_NOFILE - 512):
 # PM_VERIFY_MAX_CONNECTIONS=2560
@@ -37,17 +38,51 @@ PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 # PM_VERIFY_WORKER_ID=trusted-core-1
 ```
 
+Formal queues prune expired results first. At 4,096 jobs, a new request can then evict the oldest settled result whose age has reached `PM_VERIFY_MIN_QUERY_GRACE_SECS`. The grace period also applies to count-only pruning. If every slot is active or still within grace, retry after `429 queue_capacity_exceeded`. Byte-budget failures still return 503.
+
+Host defaults to a 2-second reconcile interval (`PM_VERIFY_RECONCILE_INTERVAL_MS=2000`) and scans up to 64 pending MCP jobs per sweep. A 4,096-job rotation takes 128 seconds at that rate. The default 300 seconds allows two nominal rotations plus 44 seconds. Increase it for slower sweeps or longer intervals. Host reads do not acknowledge consumption. Monitor `queue_metrics.capacity_evictions_total` in `/v1/stats` and `queue_capacity_eviction` warnings.
+
 All configured static secrets (`PM_VERIFY_SUBMIT_TOKEN`, `PM_VERIFY_RECEIPT_KEY`, `PM_VERIFY_WORKER_TOKEN`, `PM_VERIFY_HOST_CALLBACK_TOKEN`) must be at least 32 printable ASCII characters, mutually distinct, and must not start with `pmt_` (reserved for participant PATs). `PM_VERIFY_HOST_URL` must be a loopback HTTP origin (`http://127.0.0.1:<port>` or `http://[::1]:<port>`). On the Worker side, `PM_VERIFY_WORKER_TOKEN_FILE` (absolute regular file, `O_NOFOLLOW`, max 4096 bytes) may be used instead of `PM_VERIFY_WORKER_TOKEN`.
 
 ## Reverse proxy boundary
 
-Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 12 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
+Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/enroll`, `POST /v1/capacity`, `POST /v1/resource-claim`, `POST /v1/dispatch-ack`, `POST /v1/start`, `POST /v1/decline`, `POST /v1/claim`, `POST /v1/payload`, `POST /v1/runner-payload`, `POST /v1/renew`, `POST /v1/complete` (plus transitional `POST /v1/draft/enroll` and `POST /v1/draft/plan` while older containers upgrade — 13 worker POST routes total). Never proxy `127.0.0.1:8791` or `/internal/*`.
 
 Configure the reverse proxy with a `64 KiB` request body limit on the Worker surface and an upstream read timeout of `>= 60s` (exceeding the `25s` long-poll window and `40s` server connection timeout). Ensure `LimitNOFILE=16384` (configured in `deploy/pm-verifier-server.service`) so `PM_VERIFY_MAX_CONNECTIONS` is not clamped by the default `1024` FD limit.
 
+### Checking the public Worker routes
+
+For Nginx, include [worker-ingress.nginx.conf.example](worker-ingress.nginx.conf.example)
+inside the existing HTTPS `server`. Review the active configuration first.
+Replace the old Worker locations together, including any exact matches that
+would override the prefix. Keep TLS, site access controls and unrelated routes
+intact. Point the upstream at the local **Worker** socket and preserve
+`Authorization` and all `X-PM-*` headers. Do not add them to access logs.
+If the site inherits response headers such as HSTS, repeat the applicable
+headers on the 405 branch where `add_header Allow` overrides inheritance.
+Check any inherited `proxy_set_header` directives as well.
+
+Keep a backup outside the include path. Run `nginx -t` before a graceful
+reload. From outside the proxy, run the following check after the Server and
+proxy changes and before rolling out Workers. This also works for the
+ProofMesh Caddy configuration with the same route list.
+
+```sh
+bash deploy/check-worker-ingress.sh https://worker.example.org
+```
+
+This opt-in check uses no credentials and submits no jobs. All 11 native POST
+routes must reach authentication (401), GET on the acknowledgement route
+must return 405, and unknown or management paths must return 404. Checking
+only `/v1/claim` and `/v1/stats` can miss an outdated proxy. A passing check
+does not establish that a signed job can complete. If it fails, stop the
+rollout, check the Worker listener and active locations, and restore the
+backup with another config test and graceful reload if necessary. The
+Verifier deploy receiver does not install this site configuration.
+
 ## Security invariants
 
-- Internal routes (`GET /healthz` unauthenticated; authenticated `POST /v1/enqueue`, `POST /v1/enqueue-lean`, `POST /v1/enqueue-runner`, `POST /v1/status`, `GET /v1/stats`, `POST /v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`). Staging (`https://proofmesh.atan2.cc`) and production (`https://proofmesh.goldbach.tech`) deploy checks verify anonymous `POST /v1/claim` returns `401` and public `GET /v1/stats` returns `404`.
+- Internal routes (`GET /healthz` unauthenticated; authenticated `POST /v1/enqueue`, `POST /v1/enqueue-lean`, `POST /v1/enqueue-runner`, `POST /v1/status`, `GET /v1/stats`, `POST /v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`). Staging (the required organization Actions variable `PROOFMESH_STAGING_ORIGIN`) and production (the required organization Actions variable `PROOFMESH_PRODUCTION_ORIGIN`, a bare HTTPS origin without a trailing slash) deploy checks verify anonymous `POST /v1/claim` returns `401` and public `GET /v1/stats` returns `404`.
 - `lean4:l1-draft` jobs live strictly in memory. Pending and leased jobs share `2048` slots. Pending jobs expire after `30 min`. A separate history retains up to `2048` results for up to `30 min` from completion, evicting the oldest first. Drafts allow at most `3` attempts with a `30s` failure-time backoff per failing worker and a healthy-waiter broadcast via `notify_waiters`. They are never written to `queue.json` or signed and settle as `completed` with `draft_result` (`trusted: false`, `signed: null`).
 - PAT verification against `GET /api/health` reuses a `10s` cache for idle polls, requires a fresh check (`<= 2s` cache age) immediately before trusted L1 dispatch, and forces a zero-cache synchronous re-verification (`fresh = true`) on trusted lease renewal and HMAC receipt signing while enforcing `QuarantineStore` (`state_dir/quarantined.json`).
 - Any worker reporting `passed` on a provably-failing negative canary is quarantined immediately in memory and on disk (`0ms` local block across all PATs belonging to that member) and reported durably to `pm-host` (`POST /internal/verifiers/quarantine` with persisted outbox retry across `503` / restarts).
@@ -56,9 +91,9 @@ Configure the reverse proxy with a `64 KiB` request body limit on the Worker sur
 ## Resource protocol v1
 
 Deploy the Server and update the proxy first. Keep each Worker's capacity,
-claim, payload, start, decline, renew and complete calls on the same Server.
-One capacity report authorizes a single resource claim, including its long
-poll. Refresh before each claim. A new report invalidates older waiting polls.
+claim, dispatch acknowledgement, payload, start, decline, renew and complete
+calls on the same Server. Report capacity before each claim. A change to
+capacity, slot count or configuration invalidates older waiting polls.
 Capacity, drafts and synthetic challenges are in memory. Give each process a
 distinct Worker identity and partition its cgroup or assign a separate budget.
 See [budget sizing and Personal mode](../docs/RESOURCE_BUDGET.md).
@@ -67,19 +102,42 @@ See [budget sizing and Personal mode](../docs/RESOURCE_BUDGET.md).
 | --- | --- | --- |
 | Previous | Updated | Existing `/v1/claim`, payload, renew and complete remain available. |
 | Updated | Updated | Negotiate capacity before claiming, then start or return the lease. |
-| Updated | Previous or partial proxy | No claim. Upgrade the Server and proxy together. A legacy challenge timeout can clear readiness. |
+| Updated | Capacity v1 without `dispatch_ack` | Normal resource claims. Lost claim or start responses may need lease expiry. |
+| Updated | No capacity v1 support | No claim. Upgrade the Server and proxy together. A legacy challenge timeout can clear readiness. |
 | Personal | External Host | Existing heartbeat, Host confirmation and draft lease protocol. Native decline is unavailable on that API. |
 
 All operations below use Worker bearer authentication. Identity comes from
 the token. The Worker reports even while paused. A report expires after 90 s
-and cannot authorize another resource claim until refreshed.
+and must then be refreshed before the next resource claim.
 
 | POST path | JSON request | Success |
 | --- | --- | --- |
-| `/v1/capacity` | `{"protocol":1,"available_slots":1,"reason":"ready","config_id":"<configuration fingerprint>","mathlib":true}` | `{"protocol":1,"resource_decline":true,"ttl_secs":90}` |
+| `/v1/capacity` | `{"protocol":1,"available_slots":1,"reason":"ready","config_id":"<configuration fingerprint>","mathlib":true}` | `{"protocol":1,"resource_decline":true,"ttl_secs":90,"dispatch_ack":true}` |
 | `/v1/resource-claim` | Same headers and long polling as legacy claim | Bound request and lease or `null` |
+| `/v1/dispatch-ack` | No body. Original claim ID and scope headers | Live unstarted binding or `null`. Never schedules work. |
 | `/v1/start` | `{"request_id":"…","lease_id":"…"}` | Execution boundary acknowledged |
 | `/v1/decline` | Same binding with `"reason":"temporary"` or `"reason":"permanent"` | Returned before execution, no verdict |
+
+When capacity advertises `dispatch_ack: true`, preserve the single
+`X-PM-Dispatch-Id` header on claim, lookup and start. Use a fresh random 128-bit
+ID in lowercase hexadecimal per operation. Keep each ID local to its slot.
+Never log the IDs or configure general proxy retries of POSTs.
+
+- If a resource claim loses its response, query `/v1/dispatch-ack` with the
+  original ID and worker, capability, environment and module headers. This
+  read-only lookup cannot consume another slot, renew the lease or advance a
+  challenge. The original worker identity and capacity generation must match.
+- Start uses a separate ID. A retry of the same start may return `started`
+  only while that exact lease is live. A different ID or a legacy second
+  start still gets 409. Never execute on a conflict or decline an ambiguous
+  start. The Worker bounds fast retries of connection resets, truncated
+  transfers and 502–504 responses to a single 4.5 s window per operation.
+  Draining, authentication failure and server retry instructions take priority.
+- These keys live only on the active in-memory lease. A server restart,
+  replacement of the trusted queue snapshot by another process, a missing
+  route or an exhausted recovery window can leave a lease awaiting normal
+  expiry. The queue file format is unchanged. Upgrade the proxy, then the
+  Server, then Workers. Keep Workers on one Server throughout a lease.
 
 Decline retries must reuse the binding. A stale lease cannot return a later
 attempt. Temporary declines back off for that Worker and request. Permanent

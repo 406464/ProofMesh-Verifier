@@ -51,6 +51,7 @@ use std::{
 use tokio::sync::{Notify, OwnedMutexGuard, Semaphore};
 
 mod capacity;
+mod dispatch_ack;
 mod maintenance;
 mod trusted_completion;
 use capacity::capacity;
@@ -62,6 +63,9 @@ pub const WORKER_VERSION_HEADER: &str = "x-pm-worker-version";
 pub const MAX_LONG_POLL_SECS: u64 = 25;
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 3_072;
 pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
+/// Host defaults to a 2s reconcile interval and up to 64 pending MCP jobs
+/// per sweep. Allow two nominal rotations of 4096 jobs (2 × 128s) plus slack.
+pub const DEFAULT_MIN_QUERY_GRACE_SECS: u64 = 300;
 const RESOURCE_CAPACITY_TTL_SECS: u64 = 90;
 const CAPACITY_CONFIG_CHURN_WINDOW_SECS: u64 = 300;
 const MAX_CAPACITY_CONFIG_CHANGES_PER_WINDOW: u32 = 6;
@@ -79,6 +83,7 @@ pub struct Config {
     pub allow_self_verify: bool,
     pub canary_interval: u64,
     pub retention_secs: u64,
+    pub min_query_grace_secs: u64,
     pub max_queue_wait_secs: u64,
     pub max_retained_jobs: usize,
     pub enable_draft_compat: bool,
@@ -146,6 +151,9 @@ pub fn map_queue_error(err: &QueueError) -> ApiError {
         }
         QueueError::UntrustedVerdict(_) => ApiError::new(Code::FORBIDDEN, "untrusted_verdict"),
         QueueError::LockTimeout(_) => ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_busy"),
+        QueueError::CapacityExceeded("jobs" | "receipts") => {
+            ApiError::new(Code::TOO_MANY_REQUESTS, "queue_capacity_exceeded")
+        }
         QueueError::CapacityExceeded(_) => {
             ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_capacity_exceeded")
         }
@@ -324,6 +332,7 @@ pub fn parse_worker_version(headers: &HeaderMap) -> Result<Option<String>, ApiEr
 
 #[derive(Default)]
 pub struct ClaimMetadata {
+    ack: Option<[u8; 32]>,
     pub display_name: Option<Option<String>>,
     pub worker_version: Option<String>,
 }
@@ -353,6 +362,55 @@ where
         }
         api
     })
+}
+
+struct AdmissionCleanup {
+    pruned: Vec<String>,
+    evicted: Option<String>,
+}
+
+fn prune_for_enqueue(
+    cfg: &Config,
+    q: &mut QueueState,
+    request_id: &str,
+) -> Result<AdmissionCleanup, QueueError> {
+    let t = now();
+    let pruned = if q.jobs.len() >= cfg.max_retained_jobs {
+        q.prune_completed_with_grace(
+            t,
+            cfg.retention_secs,
+            cfg.max_retained_jobs,
+            cfg.min_query_grace_secs,
+        )
+    } else {
+        Vec::new()
+    };
+    let evicted = q.evict_for_admission(request_id, t, cfg.min_query_grace_secs)?;
+    Ok(AdmissionCleanup { pruned, evicted })
+}
+
+impl AdmissionCleanup {
+    // Called only after queue.json commits, while the queue lock still protects ID reuse.
+    fn commit(&self, cfg: &Config, new_payload: Option<&str>) {
+        cleanup_pruned(cfg, &self.pruned, new_payload);
+        if let Some(id) = &self.evicted {
+            cleanup_pruned(cfg, std::slice::from_ref(id), None);
+            cfg.registry
+                .lock()
+                .unwrap()
+                .telemetry
+                .record_capacity_eviction();
+            eprintln!(
+                "{}",
+                json!({
+                    "level": "warn",
+                    "event": "queue_capacity_eviction",
+                    "request_id": id,
+                    "retention_secs": cfg.retention_secs,
+                })
+            );
+        }
+    }
 }
 
 fn cleanup_pruned(cfg: &Config, pruned: &[String], new_payload: Option<&str>) {
@@ -395,14 +453,9 @@ async fn enqueue(
     }
     let request_id_for_tel = job.request_id.clone();
     let out = run_blocking(cfg.clone(), move |c| {
-        let t = now();
         let (val, _) = c.queue.transact_maybe_then(
             |q| {
-                let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-                } else {
-                    Vec::new()
-                };
+                let cleanup = prune_for_enqueue(c, q, &job.request_id)?;
                 let val = serde_json::to_value(q.enqueue_for_dispatch(
                     job,
                     BTreeSet::new(),
@@ -410,10 +463,10 @@ async fn enqueue(
                     c.max_queue_wait_secs,
                 )?)
                 .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
-                Ok(((val, pruned), true))
+                Ok(((val, cleanup), true))
             },
-            |(_, pruned)| {
-                cleanup_pruned(c, pruned, None);
+            |(_, cleanup)| {
+                cleanup.commit(c, None);
                 c.registry
                     .lock()
                     .unwrap()
@@ -466,14 +519,9 @@ async fn enqueue_lean(
     let request_id_for_map = payload.request.request_id.clone();
     let request_id_for_rollback = request_id_for_map.clone();
     let out = run_blocking(cfg.clone(), move |c| {
-        let t = now();
         let (val, _, _) = c.queue.transact_maybe_with_rollback(
             |q| {
-                let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-                } else {
-                    Vec::new()
-                };
+                let cleanup = prune_for_enqueue(c, q, &payload.request.request_id)?;
                 let request_id = payload.request.request_id.clone();
                 let mut wrote_new_payload = false;
                 let val = match q.status(&request_id) {
@@ -517,10 +565,10 @@ async fn enqueue_lean(
                     }
                     Err(err) => return Err(err),
                 };
-                Ok(((val, pruned, wrote_new_payload), true))
+                Ok(((val, cleanup, wrote_new_payload), true))
             },
-            |(_, pruned, _)| {
-                cleanup_pruned(c, pruned, Some(&request_id_for_map));
+            |(_, cleanup, _)| {
+                cleanup.commit(c, Some(&request_id_for_map));
                 let mut reg = c.registry.lock().unwrap();
                 reg.record_submitter(&request_id_for_map, submitter.as_deref());
                 reg.telemetry
@@ -561,14 +609,9 @@ async fn enqueue_runner(
     let request_id_for_cleanup = payload.request.request_id.clone();
     let request_id_for_rollback = request_id_for_cleanup.clone();
     let out = run_blocking(cfg.clone(), move |c| {
-        let t = now();
         let (val, _, _) = c.queue.transact_maybe_with_rollback(
             |q| {
-                let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-                } else {
-                    Vec::new()
-                };
+                let cleanup = prune_for_enqueue(c, q, &payload.request.request_id)?;
                 let request_id = payload.request.request_id.clone();
                 let mut wrote_new_payload = false;
                 let val = match q.status(&request_id) {
@@ -609,10 +652,10 @@ async fn enqueue_runner(
                     }
                     Err(err) => return Err(err),
                 };
-                Ok(((val, pruned, wrote_new_payload), true))
+                Ok(((val, cleanup, wrote_new_payload), true))
             },
-            |(_, pruned, _)| {
-                cleanup_pruned(c, pruned, Some(&request_id_for_cleanup));
+            |(_, cleanup, _)| {
+                cleanup.commit(c, Some(&request_id_for_cleanup));
                 c.registry
                     .lock()
                     .unwrap()
@@ -843,7 +886,20 @@ pub(crate) async fn claim_once_for_worker(
     let Some(dispatch_guard) = acquire_worker_dispatch(cfg, identity, generation).await? else {
         return Ok(None);
     };
-    claim_once_for_worker_locked(
+    let ack = metadata.ack;
+    if let Some(key) = ack {
+        if cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .get(&identity.worker_id)
+            .is_some_and(|w| w.recent_claims.contains(&key))
+        {
+            return Err(ApiError::new(Code::CONFLICT, "duplicate_dispatch_id"));
+        }
+    }
+    let result = claim_once_for_worker_locked(
         cfg,
         identity,
         headers,
@@ -853,7 +909,22 @@ pub(crate) async fn claim_once_for_worker(
         &dispatch_guard,
         false,
     )
-    .await
+    .await?;
+    if let (Some(key), Some(_)) = (ack, &result) {
+        if let Some(w) = cfg
+            .registry
+            .lock()
+            .unwrap()
+            .workers
+            .get_mut(&identity.worker_id)
+        {
+            if w.recent_claims.len() >= 64 {
+                w.recent_claims.pop_front();
+            }
+            w.recent_claims.push_back(key);
+        }
+    }
+    Ok(result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -874,6 +945,7 @@ pub(crate) async fn claim_once_for_worker_locked(
         return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
     }
     let modules = worker_lean_modules(headers)?;
+    let ack = metadata.ack;
     let generation = resource_config.as_ref().map(|(_, _, g)| *g);
     // Enforce active-lease admission cap per worker across compat, draft,
     // and durable trusted queues (1 for legacy /v1/claim, admission_slots for
@@ -949,6 +1021,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                 return Ok(None);
             }
             existing.claimed = true;
+            existing.ack = ack;
             let job = existing.clone();
             w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             (false, Some(job), false)
@@ -975,6 +1048,7 @@ pub(crate) async fn claim_once_for_worker_locked(
             job.config_id.clone_from(&w.capacity_config_id);
             w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
             job.claimed = true;
+            job.ack = ack;
             w.synthetic = Some(job.clone());
             (false, Some(job), false)
         } else {
@@ -1105,7 +1179,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                         return Ok((None, true));
                     };
                     if let Some((config_id, _, _)) = &trusted_resource_config {
-                        q.enable_resources(&lease, config_id)?;
+                        q.enable_resources_with_ack(&lease, config_id, ack)?;
                     }
                     let job = q.status(&lease.request_id)?.request;
                     if job.capability != c.cap || job.environment_id != c.environment {
@@ -1180,6 +1254,7 @@ pub(crate) async fn claim_once_for_worker_locked(
                 t,
                 cfg.lease_ttl_secs,
                 admission_cap,
+                ack,
             )
             .map(|res| (res, t))
         };
@@ -1359,6 +1434,10 @@ async fn claim_inner(
         }
         None
     };
+    let ack = match &capacity_poll {
+        Some((generation, _)) => dispatch_ack::claim_key(&headers, &identity, *generation)?,
+        None => None,
+    };
     let supports_allow_sorry = worker_supports_allow_sorry(&headers, &identity);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let unused_notify = Notify::new();
@@ -1419,6 +1498,7 @@ async fn claim_inner(
             &headers,
             supports_allow_sorry,
             ClaimMetadata {
+                ack,
                 display_name: display_name.take(),
                 worker_version: worker_version.take(),
             },
@@ -1492,6 +1572,7 @@ async fn start_execution(
     if !is_valid_identifier(&r.request_id) || !is_valid_lease_id(&r.lease_id) {
         return Err(ApiError::new(Code::BAD_REQUEST, "invalid_request"));
     }
+    let ack = dispatch_ack::start_key(&headers, &identity)?;
     let t = now();
     {
         let mut reg = cfg.registry.lock().unwrap();
@@ -1504,11 +1585,12 @@ async fn start_execution(
                 if s.lease.lease_id != r.lease_id
                     || s.lease.expires_at <= t
                     || s.config_id.is_none()
-                    || s.started
+                    || (s.started && (ack.is_none() || s.ack != ack))
                 {
                     return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
                 }
                 s.started = true;
+                s.ack = ack;
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 return Ok(Json(json!({"status":"started"})));
             }
@@ -1518,7 +1600,7 @@ async fn start_execution(
         let started_draft = {
             let mut dq = cfg.draft_queue.lock().unwrap();
             if dq.contains_active(&r.request_id) {
-                dq.start(&r.request_id, &r.lease_id, &identity.worker_id, t)?;
+                dq.start_with_ack(&r.request_id, &r.lease_id, &identity.worker_id, t, ack)?;
                 true
             } else {
                 false
@@ -1537,8 +1619,8 @@ async fn start_execution(
     let worker = identity.worker_id.clone();
     run_blocking(cfg.clone(), move |c| {
         c.queue.transact_maybe(|q| {
-            q.start_execution(&req, &lease, &worker, now())?;
-            Ok(((), true))
+            let changed = q.start_execution_with_ack(&req, &lease, &worker, now(), ack)?;
+            Ok(((), changed))
         })
     })
     .await?;
@@ -2611,6 +2693,7 @@ pub fn build_worker_router(cfg: App) -> Router {
         .route("/v1/capacity", post(capacity))
         .route("/v1/claim", post(claim))
         .route("/v1/resource-claim", post(resource_claim))
+        .route("/v1/dispatch-ack", post(dispatch_ack::lookup))
         .route("/v1/start", post(start_execution))
         .route("/v1/decline", post(decline_resources))
         .route("/v1/payload", post(fetch_payload))

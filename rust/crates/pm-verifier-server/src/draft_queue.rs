@@ -40,6 +40,8 @@ fn random_lease_seq() -> u64 {
     u64::from_be_bytes(b).max(1)
 }
 
+mod ack;
+
 #[derive(Clone)]
 struct DraftJob {
     payload: LeanPayload,
@@ -54,6 +56,7 @@ struct DraftJob {
 
 #[derive(Clone)]
 struct ActiveDraft {
+    ack: Option<[u8; 32]>,
     job: DraftJob,
     lease: ExecutionLease,
     started: bool,
@@ -182,6 +185,7 @@ impl DraftQueue {
             now,
             lease_ttl_secs,
             1,
+            None,
         )
     }
 
@@ -195,6 +199,7 @@ impl DraftQueue {
         now: u64,
         lease_ttl_secs: u64,
         max_active: u64,
+        ack: Option<[u8; 32]>,
     ) -> Option<(Request, ExecutionLease, LeanPayload)> {
         self.reap(now);
         // Hard cap: bounded by the worker's reported admission slots (default 1).
@@ -245,6 +250,7 @@ impl DraftQueue {
         self.active.insert(
             request.request_id.clone(),
             ActiveDraft {
+                ack,
                 job,
                 lease: lease.clone(),
                 started: false,
@@ -252,30 +258,6 @@ impl DraftQueue {
             },
         );
         Some((request, lease, worker_payload))
-    }
-
-    pub fn start(
-        &mut self,
-        request_id: &str,
-        lease_id: &str,
-        worker_id: &str,
-        now: u64,
-    ) -> Result<(), ApiError> {
-        self.reap(now);
-        let active = self
-            .active
-            .get_mut(request_id)
-            .ok_or_else(|| ApiError::new(Code::CONFLICT, "stale_lease"))?;
-        if active.started
-            || active.config_id.is_none()
-            || active.lease.lease_id != lease_id
-            || active.lease.worker_id != worker_id
-            || active.lease.expires_at <= now
-        {
-            return Err(ApiError::new(Code::CONFLICT, "stale_lease"));
-        }
-        active.started = true;
-        Ok(())
     }
 
     pub fn tracks_decline(&self, request: &str, lease: &str) -> bool {

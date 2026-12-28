@@ -1,0 +1,24 @@
+# Include inside the HTTPS server owning the Worker API.
+# Replace the old /v1 locations together. Exact-match locations take precedence.
+# Only the Worker listener may appear here. Never use the Host listener (8791).
+location = /v1 { return 404; }
+location ^~ /v1/ {
+    if ($uri !~ "^/v1/(?:enroll|capacity|resource-claim|dispatch-ack|start|decline|claim|payload|runner-payload|renew|complete|draft/enroll|draft/plan)$") {
+        return 404;
+    }
+    if ($request_method != POST) {
+        add_header Allow POST always;
+        return 405;
+    }
+
+    client_max_body_size 64k;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Connection "";
+    proxy_pass_request_headers on;
+    proxy_cache off;
+    proxy_intercept_errors off;
+    proxy_next_upstream off;
+    proxy_read_timeout 65s;
+    proxy_pass http://127.0.0.1:8792;
+}

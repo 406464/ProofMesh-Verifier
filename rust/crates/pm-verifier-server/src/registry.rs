@@ -61,6 +61,7 @@ pub enum SyntheticKind {
 
 #[derive(Clone)]
 pub struct SyntheticJob {
+    pub ack: Option<[u8; 32]>,
     pub kind: SyntheticKind,
     pub request: Request,
     pub lease: ExecutionLease,
@@ -112,6 +113,8 @@ impl CompatBinding {
 
 #[derive(Default)]
 pub struct WorkerState {
+    /// Reject accidental resubmission of a recently assigned claim ID.
+    pub recent_claims: VecDeque<[u8; 32]>,
     pub member_id: Option<String>,
     pub display_name: Option<String>,
     pub worker_version: Option<String>,
@@ -509,6 +512,7 @@ impl WorkerRegistry {
             submitter_member_id: None,
         };
         SyntheticJob {
+            ack: None,
             kind: SyntheticKind::Probe {
                 for_trusted: identity.trusted,
             },
@@ -548,6 +552,7 @@ impl WorkerRegistry {
             kind,
         );
         SyntheticJob {
+            ack: None,
             kind: SyntheticKind::Canary { kind },
             request,
             lease,
