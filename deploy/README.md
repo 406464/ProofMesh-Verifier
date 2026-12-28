@@ -28,7 +28,8 @@ PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 # Optional tuning:
 # PM_VERIFY_LEASE_TTL_SECS=120         # range [5, 3600]
 # PM_VERIFY_MAX_QUEUE_WAIT_SECS=86400  # time from enqueue to last allowed dispatch, 1s to 365d
-# PM_VERIFY_RETENTION_SECS=86400       # minimum settled-job retention (max 365d, 0 keeps latest 3072 settled jobs)
+# PM_VERIFY_RETENTION_SECS=86400       # settled-job TTL (max 365d, 0 keeps latest 3072, subject to capacity)
+# PM_VERIFY_MIN_QUERY_GRACE_SECS=300   # 1..3600 seconds, at most the nonzero TTL
 # PM_VERIFY_ALLOW_NON_LOOPBACK=0       # set 1 only behind TLS proxy
 # Optional worker connection cap (128..=8192, default 2560; clamped to RLIMIT_NOFILE - 512):
 # PM_VERIFY_MAX_CONNECTIONS=2560
@@ -36,6 +37,10 @@ PM_VERIFY_ENABLE_DRAFT_COMPAT=1
 # PM_VERIFY_WORKER_TOKEN=<32+ random ASCII>
 # PM_VERIFY_WORKER_ID=trusted-core-1
 ```
+
+Formal queues prune expired results first. At 4,096 jobs, a new request can then evict the oldest settled result whose age has reached `PM_VERIFY_MIN_QUERY_GRACE_SECS`. The grace period also applies to count-only pruning. If every slot is active or still within grace, retry after `429 queue_capacity_exceeded`. Byte-budget failures still return 503.
+
+Host defaults to a 2-second reconcile interval (`PM_VERIFY_RECONCILE_INTERVAL_MS=2000`) and scans up to 64 pending MCP jobs per sweep. A 4,096-job rotation takes 128 seconds at that rate. The default 300 seconds allows two nominal rotations plus 44 seconds. Increase it for slower sweeps or longer intervals. Host reads do not acknowledge consumption. Monitor `queue_metrics.capacity_evictions_total` in `/v1/stats` and `queue_capacity_eviction` warnings.
 
 All configured static secrets (`PM_VERIFY_SUBMIT_TOKEN`, `PM_VERIFY_RECEIPT_KEY`, `PM_VERIFY_WORKER_TOKEN`, `PM_VERIFY_HOST_CALLBACK_TOKEN`) must be at least 32 printable ASCII characters, mutually distinct, and must not start with `pmt_` (reserved for participant PATs). `PM_VERIFY_HOST_URL` must be a loopback HTTP origin (`http://127.0.0.1:<port>` or `http://[::1]:<port>`). On the Worker side, `PM_VERIFY_WORKER_TOKEN_FILE` (absolute regular file, `O_NOFOLLOW`, max 4096 bytes) may be used instead of `PM_VERIFY_WORKER_TOKEN`.
 

@@ -25,7 +25,7 @@ use crate::{
     draft_queue::DraftQueue,
     http::{
         build_internal_router, build_router, build_worker_router, prune_settled_queue_entries, App,
-        Config, DEFAULT_MAX_RETAINED_JOBS, DEFAULT_RETENTION_SECS,
+        Config, DEFAULT_MAX_RETAINED_JOBS, DEFAULT_MIN_QUERY_GRACE_SECS, DEFAULT_RETENTION_SECS,
     },
     payload::{PayloadStore, RunnerPayloadStore},
     quarantine::QuarantineStore,
@@ -241,6 +241,21 @@ fn parse_u64_env(name: &'static str, default: u64, max: u64) -> Result<u64, Star
             Ok(v)
         }
     }
+}
+
+fn parse_min_query_grace(raw: Option<&str>, retention_secs: u64) -> Result<u64, StartupError> {
+    let secs = match raw {
+        None => DEFAULT_MIN_QUERY_GRACE_SECS,
+        Some(raw) => raw.parse::<u64>().map_err(|_| {
+            StartupError::InvalidConfig("PM_VERIFY_MIN_QUERY_GRACE_SECS must be an integer")
+        })?,
+    };
+    if !(1..=3600).contains(&secs) || (retention_secs > 0 && secs > retention_secs) {
+        return Err(StartupError::InvalidConfig(
+            "PM_VERIFY_MIN_QUERY_GRACE_SECS must be 1..=3600 and cannot exceed a nonzero PM_VERIFY_RETENTION_SECS",
+        ));
+    }
+    Ok(secs)
 }
 
 /// Resolve the canonical `PM_VERIFY_QUARANTINE_TOKEN` with deprecated fallback
@@ -463,6 +478,10 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         DEFAULT_RETENTION_SECS,
         365 * 86_400,
     )?;
+    let min_query_grace_secs = parse_min_query_grace(
+        read_optional_trimmed("PM_VERIFY_MIN_QUERY_GRACE_SECS")?.as_deref(),
+        retention_secs,
+    )?;
     let max_worker_connections = parse_max_worker_connections(
         read_optional_trimmed("PM_VERIFY_MAX_CONNECTIONS")?.as_deref(),
     )?;
@@ -538,6 +557,7 @@ fn load_config() -> Result<LoadedServer, StartupError> {
         allow_self_verify,
         canary_interval,
         retention_secs,
+        min_query_grace_secs,
         max_queue_wait_secs,
         max_retained_jobs: DEFAULT_MAX_RETAINED_JOBS,
         enable_draft_compat,

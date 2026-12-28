@@ -17,6 +17,7 @@
 
 mod ack;
 mod index;
+mod retention;
 mod snapshot;
 
 use crate::fs_util::create_private_dir_all;
@@ -220,6 +221,16 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    fn settled_at(&self) -> Option<u64> {
+        match self.state {
+            JobState::Queued | JobState::Leased => None,
+            JobState::Completed | JobState::Exhausted => Some(
+                self.dispatch_timeout_at()
+                    .unwrap_or_else(|| self.attempt_history.last().map_or(0, |a| a.recorded_at)),
+            ),
+        }
+    }
+
     pub fn resource_config_id(&self) -> Option<&str> {
         self.resource.as_ref().map(|lease| lease.config_id.as_str())
     }
@@ -979,42 +990,6 @@ impl QueueState {
             receipt: self.receipts.get(request_id).cloned(),
             dispatch_timeout_at: job.dispatch_timeout_at(),
         })
-    }
-
-    /// Keep settled jobs for the full `retention_secs` after their last attempt.
-    /// The Host does not acknowledge consumption, so a full queue must refuse new
-    /// work before evicting unexpired results. With time expiry disabled (zero),
-    /// keep the latest `max_retained` settled jobs. Return IDs for sidecar cleanup.
-    pub fn prune_completed(
-        &mut self,
-        now: u64,
-        retention_secs: u64,
-        max_retained: usize,
-    ) -> Vec<String> {
-        let mut candidates: Vec<_> = self
-            .jobs
-            .values()
-            .filter(|job| matches!(job.state, JobState::Completed | JobState::Exhausted))
-            .filter_map(|job| {
-                let finished_at = job
-                    .dispatch_timeout_at()
-                    .unwrap_or_else(|| job.attempt_history.last().map_or(0, |a| a.recorded_at));
-                (now.saturating_sub(finished_at) >= retention_secs)
-                    .then(|| (finished_at, job.enqueue_seq, job.request.request_id.clone()))
-            })
-            .collect();
-        candidates.sort_unstable();
-        if retention_secs == 0 {
-            candidates.truncate(candidates.len().saturating_sub(max_retained));
-        }
-
-        let mut pruned = Vec::with_capacity(candidates.len());
-        for (_, _, request_id) in candidates {
-            self.jobs.remove(&request_id);
-            self.receipts.remove(&request_id);
-            pruned.push(request_id);
-        }
-        pruned
     }
 }
 

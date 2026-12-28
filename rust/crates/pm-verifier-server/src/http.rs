@@ -63,6 +63,9 @@ pub const WORKER_VERSION_HEADER: &str = "x-pm-worker-version";
 pub const MAX_LONG_POLL_SECS: u64 = 25;
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 3_072;
 pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
+/// Host defaults to a 2s reconcile interval and up to 64 pending MCP jobs
+/// per sweep. Allow two nominal rotations of 4096 jobs (2 × 128s) plus slack.
+pub const DEFAULT_MIN_QUERY_GRACE_SECS: u64 = 300;
 const RESOURCE_CAPACITY_TTL_SECS: u64 = 90;
 const CAPACITY_CONFIG_CHURN_WINDOW_SECS: u64 = 300;
 const MAX_CAPACITY_CONFIG_CHANGES_PER_WINDOW: u32 = 6;
@@ -80,6 +83,7 @@ pub struct Config {
     pub allow_self_verify: bool,
     pub canary_interval: u64,
     pub retention_secs: u64,
+    pub min_query_grace_secs: u64,
     pub max_queue_wait_secs: u64,
     pub max_retained_jobs: usize,
     pub enable_draft_compat: bool,
@@ -147,6 +151,9 @@ pub fn map_queue_error(err: &QueueError) -> ApiError {
         }
         QueueError::UntrustedVerdict(_) => ApiError::new(Code::FORBIDDEN, "untrusted_verdict"),
         QueueError::LockTimeout(_) => ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_busy"),
+        QueueError::CapacityExceeded("jobs" | "receipts") => {
+            ApiError::new(Code::TOO_MANY_REQUESTS, "queue_capacity_exceeded")
+        }
         QueueError::CapacityExceeded(_) => {
             ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_capacity_exceeded")
         }
@@ -357,6 +364,55 @@ where
     })
 }
 
+struct AdmissionCleanup {
+    pruned: Vec<String>,
+    evicted: Option<String>,
+}
+
+fn prune_for_enqueue(
+    cfg: &Config,
+    q: &mut QueueState,
+    request_id: &str,
+) -> Result<AdmissionCleanup, QueueError> {
+    let t = now();
+    let pruned = if q.jobs.len() >= cfg.max_retained_jobs {
+        q.prune_completed_with_grace(
+            t,
+            cfg.retention_secs,
+            cfg.max_retained_jobs,
+            cfg.min_query_grace_secs,
+        )
+    } else {
+        Vec::new()
+    };
+    let evicted = q.evict_for_admission(request_id, t, cfg.min_query_grace_secs)?;
+    Ok(AdmissionCleanup { pruned, evicted })
+}
+
+impl AdmissionCleanup {
+    // Called only after queue.json commits, while the queue lock still protects ID reuse.
+    fn commit(&self, cfg: &Config, new_payload: Option<&str>) {
+        cleanup_pruned(cfg, &self.pruned, new_payload);
+        if let Some(id) = &self.evicted {
+            cleanup_pruned(cfg, std::slice::from_ref(id), None);
+            cfg.registry
+                .lock()
+                .unwrap()
+                .telemetry
+                .record_capacity_eviction();
+            eprintln!(
+                "{}",
+                json!({
+                    "level": "warn",
+                    "event": "queue_capacity_eviction",
+                    "request_id": id,
+                    "retention_secs": cfg.retention_secs,
+                })
+            );
+        }
+    }
+}
+
 fn cleanup_pruned(cfg: &Config, pruned: &[String], new_payload: Option<&str>) {
     if pruned.is_empty() {
         return;
@@ -397,14 +453,9 @@ async fn enqueue(
     }
     let request_id_for_tel = job.request_id.clone();
     let out = run_blocking(cfg.clone(), move |c| {
-        let t = now();
         let (val, _) = c.queue.transact_maybe_then(
             |q| {
-                let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-                } else {
-                    Vec::new()
-                };
+                let cleanup = prune_for_enqueue(c, q, &job.request_id)?;
                 let val = serde_json::to_value(q.enqueue_for_dispatch(
                     job,
                     BTreeSet::new(),
@@ -412,10 +463,10 @@ async fn enqueue(
                     c.max_queue_wait_secs,
                 )?)
                 .map_err(|e| QueueError::Io(format!("serialize enqueue result: {e}")))?;
-                Ok(((val, pruned), true))
+                Ok(((val, cleanup), true))
             },
-            |(_, pruned)| {
-                cleanup_pruned(c, pruned, None);
+            |(_, cleanup)| {
+                cleanup.commit(c, None);
                 c.registry
                     .lock()
                     .unwrap()
@@ -468,14 +519,9 @@ async fn enqueue_lean(
     let request_id_for_map = payload.request.request_id.clone();
     let request_id_for_rollback = request_id_for_map.clone();
     let out = run_blocking(cfg.clone(), move |c| {
-        let t = now();
         let (val, _, _) = c.queue.transact_maybe_with_rollback(
             |q| {
-                let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-                } else {
-                    Vec::new()
-                };
+                let cleanup = prune_for_enqueue(c, q, &payload.request.request_id)?;
                 let request_id = payload.request.request_id.clone();
                 let mut wrote_new_payload = false;
                 let val = match q.status(&request_id) {
@@ -519,10 +565,10 @@ async fn enqueue_lean(
                     }
                     Err(err) => return Err(err),
                 };
-                Ok(((val, pruned, wrote_new_payload), true))
+                Ok(((val, cleanup, wrote_new_payload), true))
             },
-            |(_, pruned, _)| {
-                cleanup_pruned(c, pruned, Some(&request_id_for_map));
+            |(_, cleanup, _)| {
+                cleanup.commit(c, Some(&request_id_for_map));
                 let mut reg = c.registry.lock().unwrap();
                 reg.record_submitter(&request_id_for_map, submitter.as_deref());
                 reg.telemetry
@@ -563,14 +609,9 @@ async fn enqueue_runner(
     let request_id_for_cleanup = payload.request.request_id.clone();
     let request_id_for_rollback = request_id_for_cleanup.clone();
     let out = run_blocking(cfg.clone(), move |c| {
-        let t = now();
         let (val, _, _) = c.queue.transact_maybe_with_rollback(
             |q| {
-                let pruned = if q.jobs.len() >= c.max_retained_jobs {
-                    q.prune_completed(t, c.retention_secs, c.max_retained_jobs)
-                } else {
-                    Vec::new()
-                };
+                let cleanup = prune_for_enqueue(c, q, &payload.request.request_id)?;
                 let request_id = payload.request.request_id.clone();
                 let mut wrote_new_payload = false;
                 let val = match q.status(&request_id) {
@@ -611,10 +652,10 @@ async fn enqueue_runner(
                     }
                     Err(err) => return Err(err),
                 };
-                Ok(((val, pruned, wrote_new_payload), true))
+                Ok(((val, cleanup, wrote_new_payload), true))
             },
-            |(_, pruned, _)| {
-                cleanup_pruned(c, pruned, Some(&request_id_for_cleanup));
+            |(_, cleanup, _)| {
+                cleanup.commit(c, Some(&request_id_for_cleanup));
                 c.registry
                     .lock()
                     .unwrap()
