@@ -45,6 +45,36 @@ Expose **only** the Worker listener (`127.0.0.1:8792`) behind TLS on `POST /v1/e
 
 Configure the reverse proxy with a `64 KiB` request body limit on the Worker surface and an upstream read timeout of `>= 60s` (exceeding the `25s` long-poll window and `40s` server connection timeout). Ensure `LimitNOFILE=16384` (configured in `deploy/pm-verifier-server.service`) so `PM_VERIFY_MAX_CONNECTIONS` is not clamped by the default `1024` FD limit.
 
+### Checking the public Worker routes
+
+For Nginx, include [worker-ingress.nginx.conf.example](worker-ingress.nginx.conf.example)
+inside the existing HTTPS `server`. Review the active configuration first.
+Replace the old Worker locations together, including any exact matches that
+would override the prefix. Keep TLS, site access controls and unrelated routes
+intact. Point the upstream at the local **Worker** socket and preserve
+`Authorization` and all `X-PM-*` headers. Do not add them to access logs.
+If the site inherits response headers such as HSTS, repeat the applicable
+headers on the 405 branch where `add_header Allow` overrides inheritance.
+Check any inherited `proxy_set_header` directives as well.
+
+Keep a backup outside the include path. Run `nginx -t` before a graceful
+reload. From outside the proxy, run the following check after the Server and
+proxy changes and before rolling out Workers. This also works for the
+ProofMesh Caddy configuration with the same route list.
+
+```sh
+bash deploy/check-worker-ingress.sh https://worker.example.org
+```
+
+This opt-in check uses no credentials and submits no jobs. All 11 native POST
+routes must reach authentication (401), GET on the acknowledgement route
+must return 405, and unknown or management paths must return 404. Checking
+only `/v1/claim` and `/v1/stats` can miss an outdated proxy. A passing check
+does not establish that a signed job can complete. If it fails, stop the
+rollout, check the Worker listener and active locations, and restore the
+backup with another config test and graceful reload if necessary. The
+Verifier deploy receiver does not install this site configuration.
+
 ## Security invariants
 
 - Internal routes (`GET /healthz` unauthenticated; authenticated `POST /v1/enqueue`, `POST /v1/enqueue-lean`, `POST /v1/enqueue-runner`, `POST /v1/status`, `GET /v1/stats`, `POST /v1/workers/unquarantine`) exist only on `PM_VERIFY_BIND` (`:8791`). Staging (the required organization Actions variable `PROOFMESH_STAGING_ORIGIN`) and production (the required organization Actions variable `PROOFMESH_PRODUCTION_ORIGIN`, a bare HTTPS origin without a trailing slash) deploy checks verify anonymous `POST /v1/claim` returns `401` and public `GET /v1/stats` returns `404`.
