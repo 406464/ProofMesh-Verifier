@@ -48,8 +48,7 @@ class Host(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         assert self.path == "/api/health"
-        assert self.headers["Authorization"] in {"Bearer " + pat, "Bearer " + peer}
-        member = "alice" if self.headers["Authorization"] == "Bearer " + pat else "bob"
+        member = members[self.headers["Authorization"]]
         self.send_response(200)
         self.end_headers()
         self.wfile.write(json.dumps(dict(ok=True, member_id=member, role="planner",
@@ -67,6 +66,17 @@ def start(binary, addr, **env):
         except OSError:
             time.sleep(.05)
     raise TimeoutError(binary)
+
+
+def legacy_probe_receipt(token):
+    # A pre-capacity worker binds the plan before claiming its probe.
+    plan = post(worker_url, "/v1/draft/plan", token)[0]
+    bound = post(worker_url, "/v1/claim", token)[0]
+    assert bound["request"] == plan["request"]
+    assert plan["request"]["project_id"] == "probe"
+    lease = bound["lease"]
+    assert lease["worker_id"] == hashlib.sha256(token.encode()).hexdigest()
+    return dict(plan["request"], **{k: lease[k] for k in ("worker_id", "lease_id", "epoch", "attempt")})
 
 
 def run_plan():
@@ -90,6 +100,8 @@ if __name__ == "__main__":
     bins, lean, workspace = [Path(arg).resolve() for arg in sys.argv[1:]]
     pat = "pmt_" + secrets.token_hex(32)
     peer = "pmt_" + secrets.token_hex(32)
+    legacy = "pmt_" + secrets.token_hex(32)
+    members = {"Bearer " + pat: "alice", "Bearer " + peer: "bob", "Bearer " + legacy: "carol"}
     submit, executor, signing, quarantine = [secrets.token_hex(32) for _ in range(4)]
     internal_url = f"http://127.0.0.1:{port()}"
     worker_url = f"http://127.0.0.1:{port()}"
@@ -112,6 +124,8 @@ if __name__ == "__main__":
                   PM_VERIFY_CAPABILITY="lean4:l1",
                   PM_VERIFY_ENVIRONMENT="lean436",
                   PM_VERIFY_CANARY_INTERVAL="0")
+            probe = legacy_probe_receipt(legacy)
+            post(worker_url, "/v1/complete", legacy, dict(probe, outcome="passed", trusted=True))
             enroll_native = post(worker_url, "/v1/enroll", pat)[0]
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
             assert enroll_native["worker_id"] == worker_id
@@ -125,17 +139,26 @@ if __name__ == "__main__":
                        content_sha256=hashlib.sha256(source.encode()).hexdigest())
             payload = dict(request=job, source=source, signatures=["theorem participant_example : True"])
             post(internal_url, "/v1/enqueue-lean", submit, payload)
-            post(worker_url, "/v1/draft/plan", pat, expected=204)
+            post(worker_url, "/v1/draft/plan", legacy, expected=204)
+            post(worker_url, "/v1/draft/plan", pat, expected=409)
+            assert post(worker_url, "/v1/claim", pat)[0] is None
             Host.role = "trusted_verifier"
+            assert post(worker_url, "/v1/enroll", legacy)[0]["trusted"]
+            probe = legacy_probe_receipt(legacy)
+            post(worker_url, "/v1/complete", legacy,
+                 dict(probe, outcome="infra_fault", trusted=False, failure_class="environment"), 422)
+            post(worker_url, "/v1/draft/plan", legacy, expected=429)
             run_plan()
             assert post(worker_url, "/v1/draft/enroll", pat)[0]["ready"]
-            post(worker_url, "/v1/draft/plan", pat)
+            post(worker_url, "/v1/draft/plan", pat, expected=409)
             first = post(worker_url, "/v1/claim", pat)[0]["lease"]
-            fault = dict(job, worker_id=worker_id, lease_id=first["lease_id"], epoch=first["epoch"],
+            assert first["worker_id"] == enroll_native["worker_alias"]
+            fault = dict(job, worker_id=first["worker_id"], lease_id=first["lease_id"], epoch=first["epoch"],
                          attempt=first["attempt"], outcome="infra_fault", trusted=False,
                          failure_class="environment")
             post(worker_url, "/v1/complete", pat, fault, 200)
-            post(worker_url, "/v1/draft/plan", pat, expected=429)
+            assert not post(worker_url, "/v1/enroll", pat)[0]["ready"]
+            assert post(worker_url, "/v1/claim", pat)[0] is None
             pat, peer = peer, pat
             enroll_native = post(worker_url, "/v1/enroll", pat)[0]
             worker_id = post(worker_url, "/v1/draft/enroll", pat)[0]["worker_id"]
@@ -153,12 +176,13 @@ if __name__ == "__main__":
             print("trusted probe, fault cooldown, peer retry and signed L1 passed")
             job.update(request_id="two", delivery_id="two")
             post(internal_url, "/v1/enqueue-lean", submit, payload)
-            post(worker_url, "/v1/draft/plan", pat)
+            post(worker_url, "/v1/draft/plan", pat, expected=409)
             assignment = post(worker_url, "/v1/claim", pat)[0]
             lease = assignment["lease"]
+            assert lease["worker_id"] == enroll_native["worker_alias"]
             renewal = dict(request_id="two", lease_id=lease["lease_id"])
-            assert post(worker_url, "/v1/renew", pat, renewal)[0]["worker_id"] == worker_id
-            receipt = dict(job, worker_id=worker_id, lease_id=lease["lease_id"], epoch=lease["epoch"],
+            assert post(worker_url, "/v1/renew", pat, renewal)[0]["worker_id"] == lease["worker_id"]
+            receipt = dict(job, worker_id=lease["worker_id"], lease_id=lease["lease_id"], epoch=lease["epoch"],
                            attempt=lease["attempt"], outcome="passed", trusted=True)
             post(worker_url, "/v1/complete", pat, dict(receipt, epoch=lease["epoch"] + 1), 409)
             Host.role = "draft_verifier"
