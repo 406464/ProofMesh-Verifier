@@ -97,7 +97,7 @@ async fn capacity_evictions(router: &Router) -> u64 {
 }
 
 #[tokio::test]
-async fn full_fresh_history_evicts_by_finish_time_then_id_and_reloads() {
+async fn full_history_evicts_past_grace_by_finish_time_then_id_and_reloads() {
     let td = tempfile::tempdir().unwrap();
     let mut cfg = static_test_app(td.path(), KEY_V1, Some("first"));
     Arc::get_mut(&mut cfg).unwrap().retention_secs = 21_600;
@@ -107,9 +107,10 @@ async fn full_fresh_history_evicts_by_finish_time_then_id_and_reloads() {
         .queue
         .transact(|q| {
             // Opposite enqueue and ID orders. The lexically first jobs finish later.
-            complete_job(q, "z-old", t - 60)?;
-            let oldest = complete_job(q, "y-old", t - 60)?;
-            for n in 2..MAX_QUEUE_JOBS {
+            complete_job(q, "z-old", t - cfg.min_query_grace_secs - 10)?;
+            let oldest = complete_job(q, "y-old", t - cfg.min_query_grace_secs - 10)?;
+            complete_job(q, "a-later", t - cfg.min_query_grace_secs)?;
+            for n in 3..MAX_QUEUE_JOBS {
                 complete_job(q, &format!("a-{n}"), t)?;
             }
             assert_eq!(q.receipts.len(), MAX_QUEUE_RECEIPTS);
@@ -176,7 +177,7 @@ async fn full_fresh_history_evicts_by_finish_time_then_id_and_reloads() {
 }
 
 #[tokio::test]
-async fn ttl_then_pressure_preserve_active_work_and_reject_an_all_active_queue() {
+async fn ttl_then_pressure_preserve_active_work_and_fresh_receipts() {
     let td = tempfile::tempdir().unwrap();
     let cfg = static_test_app(td.path(), KEY_V1, None);
     let router = build_router(cfg.clone());
@@ -185,8 +186,9 @@ async fn ttl_then_pressure_preserve_active_work_and_reject_an_all_active_queue()
         .queue
         .transact(|q| {
             complete_job(q, "expired", t - cfg.retention_secs)?;
+            complete_job(q, "past-grace", t - cfg.min_query_grace_secs)?;
             complete_job(q, "fresh", t)?;
-            for n in 2..MAX_QUEUE_JOBS {
+            for n in 3..MAX_QUEUE_JOBS {
                 q.enqueue(
                     serde_json::from_value(sample_job(&format!("active-{n}"), 'a')).unwrap(),
                 )?;
@@ -217,9 +219,10 @@ async fn ttl_then_pressure_preserve_active_work_and_reject_an_all_active_queue()
             .read(|q| {
                 assert_eq!(q.jobs.len(), MAX_QUEUE_JOBS);
                 assert!(!q.jobs.contains_key("expired"));
-                assert_eq!(q.receipts.contains_key("fresh"), evictions == 0);
-                assert_eq!(q.jobs["active-2"].active_lease.as_ref(), Some(&lease));
-                assert_eq!(q.jobs["active-3"].state, JobState::Queued);
+                assert!(q.receipts.contains_key("fresh"));
+                assert_eq!(q.receipts.contains_key("past-grace"), evictions == 0);
+                assert_eq!(q.jobs["active-4"].state, JobState::Queued);
+                assert_eq!(q.jobs["active-3"].active_lease.as_ref(), Some(&lease));
                 assert_eq!(q.jobs[id].state, JobState::Queued);
                 Ok(())
             })
@@ -234,10 +237,97 @@ async fn ttl_then_pressure_preserve_active_work_and_reject_an_all_active_queue()
         Some(sample_job("blocked", 'a')),
     )
     .await;
-    assert_eq!(code, Code::SERVICE_UNAVAILABLE);
+    assert_eq!(code, Code::TOO_MANY_REQUESTS);
     assert_eq!(body["error"], "queue_capacity_exceeded");
     assert_eq!(std::fs::read(cfg.queue.queue_path()).unwrap(), snapshot);
     assert_eq!(capacity_evictions(&router).await, 1);
+}
+
+#[test]
+fn query_grace_is_positive_bounded_and_compatible_with_retention() {
+    use crate::parse_min_query_grace;
+    assert_eq!(parse_min_query_grace(None, 21_600).unwrap(), 300);
+    assert_eq!(parse_min_query_grace(Some("3600"), 0).unwrap(), 3600);
+    assert_eq!(parse_min_query_grace(Some("1"), 1).unwrap(), 1);
+    assert!(parse_min_query_grace(Some("31"), 30).is_err());
+    for bad in ["0", "-1", "3601", "invalid", "18446744073709551616"] {
+        assert!(parse_min_query_grace(Some(bad), 21_600).is_err());
+    }
+}
+
+#[tokio::test]
+async fn host_status_reads_fresh_signed_receipt_after_capacity_backpressure() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = static_test_app(td.path(), KEY_V1, Some("first"));
+    let router = build_router(cfg.clone());
+    cfg.queue
+        .transact(|q| {
+            for n in 0..MAX_QUEUE_JOBS {
+                q.enqueue(serde_json::from_value(sample_job(&format!("job-{n}"), 'a')).unwrap())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // All slots are active. Check backpressure both before and after settlement.
+    let blocked = || {
+        send_json(
+            &router,
+            Method::POST,
+            "/v1/enqueue",
+            Some(HOST_TOKEN),
+            Some(sample_job("blocked", 'b')),
+        )
+    };
+    assert_eq!(blocked().await.0, Code::TOO_MANY_REQUESTS);
+    let (code, _, claim) =
+        send_json(&router, Method::POST, "/v1/claim", Some(WORKER_TOKEN), None).await;
+    assert_eq!(code, Code::OK, "{claim}");
+    assert_eq!(claim["request"]["request_id"], "job-0");
+    let receipt = make_receipt(&claim, "passed", None);
+    let (code, _, done) = send_json(
+        &router,
+        Method::POST,
+        "/v1/complete",
+        Some(WORKER_TOKEN),
+        Some(receipt.clone()),
+    )
+    .await;
+    assert_eq!(code, Code::OK, "{done}");
+    assert_eq!(done["status"], "completed");
+    let receipt: Receipt = serde_json::from_value(receipt).unwrap();
+    let original = cfg.signer.load("job-0", &receipt).unwrap().unwrap();
+    let snapshot = std::fs::read(cfg.queue.queue_path()).unwrap();
+    let (code, _, body) = blocked().await;
+    assert_eq!(code, Code::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["error"], "queue_capacity_exceeded");
+    assert_eq!(std::fs::read(cfg.queue.queue_path()).unwrap(), snapshot);
+    assert_eq!(capacity_evictions(&router).await, 0);
+
+    // Rotate keys before the first Host read so re-signing cannot mask sidecar loss.
+    let restarted = build_router(static_test_app(td.path(), KEY_V2, Some("second")));
+    let (code, headers, status) = send_json(
+        &restarted,
+        Method::POST,
+        "/v1/status",
+        Some(HOST_TOKEN),
+        Some(json!({"request_id": "job-0"})),
+    )
+    .await;
+    assert_eq!(code, Code::OK, "{status}");
+    assert_eq!(status["state"], "completed");
+    assert_eq!(status["request"], claim["request"]);
+    assert_eq!(kid_header(&headers), Some("first"));
+    assert_eq!(status["signed"], json!(original));
+    assert_eq!(
+        serde_json::from_str::<Receipt>(&original.payload).unwrap(),
+        receipt
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(KEY_V1.as_bytes()).unwrap();
+    mac.update(SIGNING_DOMAIN);
+    mac.update(original.payload.as_bytes());
+    mac.verify_slice(&hex::decode(original.mac).unwrap())
+        .unwrap();
 }
 
 #[tokio::test]
@@ -247,7 +337,12 @@ async fn failed_byte_reservation_rolls_back_eviction_and_signed_receipt() {
     let router = build_router(cfg.clone());
     // A legacy snapshot may have more active work than the byte budget permits.
     let mut legacy = QueueState::new(MAX_ATTEMPTS_LIMIT).unwrap();
-    let receipt = complete_job(&mut legacy, "keep", crate::http::now()).unwrap();
+    let receipt = complete_job(
+        &mut legacy,
+        "keep",
+        crate::http::now() - cfg.min_query_grace_secs,
+    )
+    .unwrap();
     cfg.signer
         .store_overwrite("keep", &cfg.signer.sign(&receipt).unwrap())
         .unwrap();

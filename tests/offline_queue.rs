@@ -161,12 +161,12 @@ fn admission_evicts_the_oldest_exhausted_job_without_a_receipt() {
     }
     let lease = q.claim("worker", &[], 121, 60).unwrap().unwrap();
     assert!(q.receipts.is_empty());
-    assert_eq!(q.evict_for_admission("z-first").unwrap(), None);
+    assert_eq!(q.evict_for_admission("z-first", 121, 10).unwrap(), None);
     assert_eq!(
-        q.evict_for_admission("new").unwrap().as_deref(),
+        q.evict_for_admission("new", 121, 10).unwrap().as_deref(),
         Some("z-first")
     );
-    assert_eq!(q.evict_for_admission("new").unwrap(), None);
+    assert_eq!(q.evict_for_admission("new", 121, 10).unwrap(), None);
     q.enqueue_for_dispatch(
         sample_request("new", "lean4:l1"),
         Default::default(),
@@ -178,6 +178,39 @@ fn admission_evicts_the_oldest_exhausted_job_without_a_receipt() {
     assert_eq!(q.status("a-later").unwrap().state, JobState::Exhausted);
     assert_eq!(q.status("active-2").unwrap().active_lease, Some(lease));
     assert_eq!(q.status("active-3").unwrap().state, JobState::Queued);
+    q.validate_invariants().unwrap();
+}
+
+#[test]
+fn admission_protects_fresh_receipts_but_evicts_past_grace_oldest_first() {
+    let mut q = QueueState::default();
+    let policy = TrustPolicy::with_trusted_executor("worker").unwrap();
+    for (id, finished_at) in [("old", 100), ("fresh", 109)] {
+        let request = sample_request(id, "lean4:l1");
+        q.enqueue(request.clone()).unwrap();
+        let lease = q.claim("worker", &[], finished_at, 60).unwrap().unwrap();
+        let receipt =
+            Receipt::from_request_and_lease(&request, &lease, Outcome::Passed, None, true, None);
+        q.complete(receipt, &policy, finished_at).unwrap();
+    }
+    for n in 0..(MAX_QUEUE_JOBS - 2) {
+        q.enqueue(sample_request(&format!("active-{n}"), "lean4:l1"))
+            .unwrap();
+    }
+
+    // At age nine the oldest receipt is still protected, even in count-only mode.
+    assert!(q.prune_completed_with_grace(109, 0, 1, 10).is_empty());
+    assert_eq!(
+        q.evict_for_admission("new", 109, 10),
+        Err(QueueError::CapacityExceeded("jobs"))
+    );
+    assert_eq!(q.clone().prune_completed_with_grace(110, 0, 1, 10), ["old"]);
+    assert_eq!(q.evict_for_admission("fresh", 110, 10).unwrap(), None);
+    assert_eq!(
+        q.evict_for_admission("new", 110, 10).unwrap().as_deref(),
+        Some("old")
+    );
+    assert!(q.receipts.contains_key("fresh"));
     q.validate_invariants().unwrap();
 }
 

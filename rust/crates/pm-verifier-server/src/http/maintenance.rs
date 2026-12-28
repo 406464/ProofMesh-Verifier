@@ -22,7 +22,12 @@ pub async fn prune_settled_queue_entries(cfg: &App) {
         let t = now();
         cfg.queue.transact_maybe_then(
             |q| {
-                let removed = q.prune_completed(t, cfg.retention_secs, cfg.max_retained_jobs);
+                let removed = q.prune_completed_with_grace(
+                    t,
+                    cfg.retention_secs,
+                    cfg.max_retained_jobs,
+                    cfg.min_query_grace_secs,
+                );
                 let live_payloads: BTreeSet<String> = q
                     .jobs
                     .values()

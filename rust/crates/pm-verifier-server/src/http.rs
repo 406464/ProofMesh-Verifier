@@ -62,6 +62,9 @@ pub const WORKER_VERSION_HEADER: &str = "x-pm-worker-version";
 pub const MAX_LONG_POLL_SECS: u64 = 25;
 pub const DEFAULT_MAX_RETAINED_JOBS: usize = 3_072;
 pub const DEFAULT_RETENTION_SECS: u64 = 86_400;
+/// Host defaults to a 2s reconcile interval and up to 64 pending MCP jobs
+/// per sweep. Allow two nominal rotations of 4096 jobs (2 × 128s) plus slack.
+pub const DEFAULT_MIN_QUERY_GRACE_SECS: u64 = 300;
 const RESOURCE_CAPACITY_TTL_SECS: u64 = 90;
 const CAPACITY_CONFIG_CHURN_WINDOW_SECS: u64 = 300;
 const MAX_CAPACITY_CONFIG_CHANGES_PER_WINDOW: u32 = 6;
@@ -79,6 +82,7 @@ pub struct Config {
     pub allow_self_verify: bool,
     pub canary_interval: u64,
     pub retention_secs: u64,
+    pub min_query_grace_secs: u64,
     pub max_queue_wait_secs: u64,
     pub max_retained_jobs: usize,
     pub enable_draft_compat: bool,
@@ -146,6 +150,9 @@ pub fn map_queue_error(err: &QueueError) -> ApiError {
         }
         QueueError::UntrustedVerdict(_) => ApiError::new(Code::FORBIDDEN, "untrusted_verdict"),
         QueueError::LockTimeout(_) => ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_busy"),
+        QueueError::CapacityExceeded("jobs" | "receipts") => {
+            ApiError::new(Code::TOO_MANY_REQUESTS, "queue_capacity_exceeded")
+        }
         QueueError::CapacityExceeded(_) => {
             ApiError::new(Code::SERVICE_UNAVAILABLE, "queue_capacity_exceeded")
         }
@@ -365,12 +372,18 @@ fn prune_for_enqueue(
     q: &mut QueueState,
     request_id: &str,
 ) -> Result<AdmissionCleanup, QueueError> {
+    let t = now();
     let pruned = if q.jobs.len() >= cfg.max_retained_jobs {
-        q.prune_completed(now(), cfg.retention_secs, cfg.max_retained_jobs)
+        q.prune_completed_with_grace(
+            t,
+            cfg.retention_secs,
+            cfg.max_retained_jobs,
+            cfg.min_query_grace_secs,
+        )
     } else {
         Vec::new()
     };
-    let evicted = q.evict_for_admission(request_id)?;
+    let evicted = q.evict_for_admission(request_id, t, cfg.min_query_grace_secs)?;
     Ok(AdmissionCleanup { pruned, evicted })
 }
 

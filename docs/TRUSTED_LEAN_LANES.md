@@ -68,7 +68,8 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 - **升级与运维**。旧快照中缺少 `dispatch` 的活跃任务从首次维护起获得完整期限。变更派发配置只影响新任务和还没有期限的旧任务。派发期限独立于租约和 `PM_VERIFY_RETENTION_SECS`，也不会延长 Host 端执行计划的有效期。按计划可用时间和队列积压设置等待上限。旧版严格解析器不能读取带 `dispatch` 的快照，升级前备份状态目录，避免混用新旧版本。回收写入失败会记录错误，并在下一轮重试。
 - **终态与幂等边界**。`passed`、`failed`（`proof_rejected`）、离线 `not_run` 及达到 `max_attempts` 的 `infra_fault` 回执均为终态 `completed`。尝试耗尽的租约过期和派发等待超时产生 `exhausted`，没有签名回执，不代表证明失败。同回执重放返回 `replayed`，同请求提交不同回执返回 `409 receipt_conflict`，旧租约或旧 `epoch` 返回 `409 stale_lease`。
 - **受信队列不接受 `not_run`**：`POST /v1/complete` 收到 `outcome="not_run"` 返回 `400 invalid_receipt`，不改任务状态、不写回执也不签名（`pm-verifier-server` 只在真实执行结果上结算）。`not_run` 只属于离线协议工具（`pm-verifier-contract serve`）；执行端未能运行时上报 `infra_fault` 加对应 `failure_class`，按上面的尝试预算重排。草稿队列同样拒绝 `not_run`。
-- **结算记录清理**　`pm-verifier-server` 每 `600` 秒清理一次，总数达到 `3072` 条时也会在入队前清理。`completed` / `exhausted` 从最后一次结算起保留 `PM_VERIFY_RETENTION_SECS`（默认 `86400` 秒，上限 365 天）。Host 查询不缩短保留期。显式设为 `0` 时按结算时间保留最近 `3072` 条终态。清理后仍满 `4096` 条时，新任务入队会提前淘汰最早结算的终态记录及其回执（同秒按 `request_id` 升序），已淘汰的结果无法再查询或重放。两种模式均不清理 `queued` / `leased`，全部名额被这两类任务占用时返回 `503 queue_capacity_exceeded`。
+- **结算记录清理**　`pm-verifier-server` 每 `600` 秒清理一次，总数达到 `3072` 条时也会在入队前清理。`completed` / `exhausted` 从最后一次结算起保留 `PM_VERIFY_RETENTION_SECS`（默认 `86400` 秒，上限 365 天）。Host 查询不缩短保留期。设为 `0` 时按结算时间保留最近 `3072` 条终态，仍在查询保护期内的记录可以暂时超过该数量。
+- **满队列回压**　清理后仍满 `4096` 条时，只淘汰已结算至少 `PM_VERIFY_MIN_QUERY_GRACE_SECS` 秒的最早一条终态及其回执（同秒按 `request_id` 升序）。保护期默认 `300` 秒，范围 `1–3600` 秒，不能超过非零保留期。Host 默认每 `2` 秒扫描至多 `64` 条待结算 MCP 任务，按此速度轮转 `4096` 条约需 `128` 秒，默认窗口可覆盖两轮。若扫表较慢，请按实际耗时调大。仅剩 `queued`、`leased` 或保护期内终态时，新请求返回 `429 queue_capacity_exceeded`。
 
 ### 内存草稿队列（`lean4:l1-draft`，仅统一 L1 池启用）
 
