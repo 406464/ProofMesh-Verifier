@@ -21,7 +21,9 @@ mod linux;
 pub mod overlay;
 #[cfg(target_os = "linux")]
 pub mod preflight;
+pub mod prewarm;
 mod probe;
+mod probe_classify;
 pub mod resources;
 mod scope;
 pub mod settings;
@@ -197,7 +199,7 @@ pub(crate) fn take_thread_peak_rss_kb() -> Option<u64> {
     THREAD_PEAK_RSS_KB.with(|cell| cell.get())
 }
 
-fn record_thread_peak_rss_kb(peak_rss_kb: Option<u64>) {
+pub(crate) fn record_thread_peak_rss_kb(peak_rss_kb: Option<u64>) {
     if let Some(kb) = peak_rss_kb {
         THREAD_PEAK_RSS_KB.with(|cell| {
             cell.set(Some(cell.get().map_or(kb, |prev| prev.max(kb))));

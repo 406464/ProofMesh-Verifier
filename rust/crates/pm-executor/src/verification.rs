@@ -199,6 +199,7 @@ impl Verifier<'_> {
             },
             stop,
             Check::Environment,
+            None,
         );
         if result.ok {
             Ok(self
@@ -233,12 +234,25 @@ impl Verifier<'_> {
             },
             stop,
             Check::Axioms(target),
+            None,
         )
     }
 
     /// Run once and require independent axiom evidence for every frozen theorem.
     pub fn verify(&self, module: &Module<'_>, stop: &AtomicBool) -> Verdict {
-        self.check(module, stop, Check::Strict)
+        self.check(module, stop, Check::Strict, None)
+    }
+
+    /// Opt-in strict verification backed by an isolated single-threaded prewarm
+    /// supervisor (`ProofMesh-Verifier#57` Plan C), with automatic fallback to
+    /// cold `lean --stdin` for ineligible imports or supervisor anomalies.
+    pub fn verify_with_prewarm(
+        &self,
+        module: &Module<'_>,
+        pool: &crate::prewarm::PrewarmPool,
+        stop: &AtomicBool,
+    ) -> Verdict {
+        self.check(module, stop, Check::Strict, Some(pool))
     }
 
     #[cfg(target_os = "linux")]
@@ -248,7 +262,7 @@ impl Verifier<'_> {
         overlays: &crate::overlay::Prepared,
         stop: &AtomicBool,
     ) -> Verdict {
-        self.check(module, stop, Check::Overlay(overlays))
+        self.check(module, stop, Check::Overlay(overlays), None)
     }
 
     /// L2 is never inferred from a strict L1 result. The operator supplies the
@@ -260,11 +274,24 @@ impl Verifier<'_> {
         toolkit: crate::preflight::Toolkit<'_>,
         stop: &AtomicBool,
     ) -> Verdict {
-        self.check(module, stop, Check::Preflight(toolkit))
+        self.check(module, stop, Check::Preflight(toolkit), None)
     }
 
     pub fn verify_template(&self, module: &Module<'_>, stop: &AtomicBool) -> TemplateResult {
-        let r = self.check(module, stop, Check::Template);
+        self.template_from_verdict(self.check(module, stop, Check::Template, None))
+    }
+
+    /// Opt-in template elaboration backed by an isolated prewarm supervisor.
+    pub fn verify_template_with_prewarm(
+        &self,
+        module: &Module<'_>,
+        pool: &crate::prewarm::PrewarmPool,
+        stop: &AtomicBool,
+    ) -> TemplateResult {
+        self.template_from_verdict(self.check(module, stop, Check::Template, Some(pool)))
+    }
+
+    fn template_from_verdict(&self, r: Verdict) -> TemplateResult {
         TemplateResult {
             elaborated: r.ok,
             compiler_checked: r.compiler_checked,
@@ -277,7 +304,13 @@ impl Verifier<'_> {
         }
     }
 
-    fn check(&self, module: &Module<'_>, stop: &AtomicBool, mode: Check<'_>) -> Verdict {
+    fn check(
+        &self,
+        module: &Module<'_>,
+        stop: &AtomicBool,
+        mode: Check<'_>,
+        prewarm: Option<&crate::prewarm::PrewarmPool>,
+    ) -> Verdict {
         let template = matches!(mode, Check::Template);
         use ExecutionClass::*;
         crate::reset_thread_peak_rss_kb();
@@ -540,27 +573,63 @@ impl Verifier<'_> {
             memory_mb: self.memory_mb,
             threads: self.threads,
         };
-        let audit = if template {
-            probe::Audit::Template
-        } else {
-            probe::Audit::Strict(&targets)
+        let make_audit = || {
+            if template {
+                probe::Audit::Template
+            } else {
+                probe::Audit::Strict(&targets)
+            }
         };
         let mut ro_binds = Vec::new();
         if let Some(root) = overlay_root {
             ro_binds.push(root);
         }
-        let result = probe::execute_targets(
-            &request,
-            limits,
-            stop,
-            Some(version),
-            audit,
-            &frozen_checks,
-            effective_lake,
-            effective_lean_path,
-            &self.sandbox,
-            &ro_binds,
-        );
+        let prewarm_outcome = match (prewarm, mode) {
+            (Some(pool), Check::Strict | Check::Template) => pool.try_execute_targets(
+                &request,
+                limits,
+                stop,
+                version,
+                &self.baseline,
+                make_audit(),
+                &frozen_checks,
+                effective_lean_path,
+                &self.sandbox,
+            ),
+            _ => None,
+        };
+        let result = match prewarm_outcome {
+            Some((outcome, peak_rss_kb)) => {
+                crate::record_thread_peak_rss_kb(peak_rss_kb);
+                outcome
+            }
+            None => {
+                if stop.load(Ordering::Acquire) {
+                    return finish(true, false, Some(Transport), "verification cancelled");
+                }
+                limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
+                if limits.timeout.is_zero() {
+                    return finish(
+                        true,
+                        false,
+                        Some(ResourceLimit),
+                        "verification deadline exceeded",
+                    );
+                }
+                probe::execute_targets(
+                    &request,
+                    limits,
+                    stop,
+                    Some(version),
+                    make_audit(),
+                    &frozen_checks,
+                    effective_lake,
+                    effective_lean_path,
+                    &self.sandbox,
+                    &ro_binds,
+                )
+            }
+        };
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }
