@@ -20,6 +20,7 @@ use crate::{
         is_worker_fault, ClaimCapacityState, CompatTarget, ResolvedClaimConfig, SyntheticKind,
         WorkerRegistry, WorkerState,
     },
+    scheduler::{self, Active, AffinityKey},
     signing::ReceiptSigner,
 };
 use axum::{
@@ -39,7 +40,7 @@ use pm_verifier_contract::{
         is_valid_identifier, is_valid_lease_id, FailureClass, Outcome, Receipt, Request as Job,
         ELAPSED_MS_HEADER, PEAK_RSS_KB_HEADER,
     },
-    queue::{JobState, QueueError, QueueState, QueueStore},
+    queue::{JobRecord, JobState, QueueError, QueueState, QueueStore},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -539,6 +540,7 @@ async fn enqueue_lean(
         return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
     }
     let declared_modules = !payload.required_modules.is_empty();
+    let key = AffinityKey::from_payload(&payload);
     let submitter = payload.submitter_member_id.clone();
     let request_id_for_map = payload.request.request_id.clone();
     let request_id_for_rollback = request_id_for_map.clone();
@@ -595,6 +597,7 @@ async fn enqueue_lean(
                 cleanup.commit(c, Some(&request_id_for_map));
                 let mut reg = c.registry.lock().unwrap();
                 reg.record_submitter(&request_id_for_map, submitter.as_deref());
+                reg.affinity_keys.insert(request_id_for_map.clone(), key);
                 reg.telemetry
                     .record_enqueue(&request_id_for_map, crate::telemetry::now_ms());
             },
@@ -950,6 +953,80 @@ pub(crate) async fn claim_once_for_worker(
     Ok(result)
 }
 
+/// Keep both scans bound to the same freshly authenticated identity and
+/// capabilities. Each scan gets its own queue-consistent submitter snapshot.
+struct TrustedFilter {
+    identity: WorkerIdentity,
+    modules: BTreeSet<String>,
+    resources: Option<(String, bool, u64)>,
+}
+
+impl TrustedFilter {
+    fn allows(
+        &self,
+        c: &Config,
+        job: &JobRecord,
+        submitters: &HashMap<String, String>,
+        t: u64,
+    ) -> bool {
+        let wid = self.identity.worker_id.as_str();
+        let config = self.resources.as_ref().map(|(id, _, _)| id.as_str());
+        if job.request.capability != c.cap
+            || job.request.environment_id != c.environment
+            || !job.resource_eligible(wid, config, t)
+            || !job.required_modules.is_subset(&self.modules)
+        {
+            return false;
+        }
+        if !job.required_modules.is_empty()
+            && job.attempt_history.iter().any(|a| {
+                a.worker_id == wid
+                    && !a.retry_same_worker
+                    && a.outcome == Outcome::InfraFault
+                    && a.failure_class == Some(FailureClass::Environment)
+            })
+        {
+            return false;
+        }
+        if !self.identity.is_static
+            && !c.allow_self_verify
+            && self.identity.member_id.as_ref().is_some_and(|member| {
+                submitters
+                    .get(&job.request.request_id)
+                    .is_some_and(|sub| sub.eq_ignore_ascii_case(member))
+            })
+        {
+            return false;
+        }
+        if c.cap.starts_with("lean4:") && matches!(self.resources, Some((_, false, _))) {
+            return matches!(c.payloads.load_for_job(job), Ok(Some(payload)) if !payload.requires_mathlib());
+        }
+        true
+    }
+
+    fn has_eligible_queued(&self, c: &Config, q: &QueueState, t: u64) -> bool {
+        // claim_has_work_filtered also returns true for maintenance-only work.
+        // Release the registry before any Mathlib sidecar reads.
+        let submitters = {
+            let reg = c.registry.lock().unwrap();
+            if reg.scheduler.trusted_reserved_slots == 0 {
+                return false;
+            }
+            if self.identity.is_static || c.allow_self_verify {
+                HashMap::new()
+            } else {
+                reg.submitters.clone()
+            }
+        };
+        q.jobs.values().any(|job| {
+            job.state == JobState::Queued
+                && job.attempts < q.max_attempts
+                && job.dispatch_deadline().is_none_or(|deadline| deadline > t)
+                && self.allows(c, job, &submitters, t)
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn claim_once_for_worker_locked(
     cfg: &App,
@@ -974,7 +1051,7 @@ pub(crate) async fn claim_once_for_worker_locked(
     // Dispatch serializes claims and settlements. Expiry can only make
     // this initial check conservative.
     let wid = identity.worker_id.clone();
-    let mut trusted_active = run_blocking(cfg.clone(), move |c| {
+    let trusted_active = run_blocking(cfg.clone(), move |c| {
         c.queue.active_count_for_worker(&wid, now)
     })
     .await?;
@@ -1091,6 +1168,7 @@ pub(crate) async fn claim_once_for_worker_locked(
     }
 
     // 2. Trusted queue (with fresh PAT verification + anti-self-verification).
+    let mut trusted_filter = None;
     if trusted_eligible {
         let fresh_id = if identity.is_static {
             identity.clone()
@@ -1103,92 +1181,93 @@ pub(crate) async fn claim_once_for_worker_locked(
         if !fresh_id.trusted {
             let mut reg = cfg.registry.lock().unwrap();
             reg.touch(&fresh_id, now());
-        } else if !cfg
+        } else if cfg
             .quarantine
             .is_identity_quarantined(&fresh_id.worker_id, fresh_id.member_id.as_deref())
         {
-            let wid = fresh_id.worker_id.clone();
-            let member = fresh_id.member_id.clone();
-            let is_static = fresh_id.is_static;
-            let trusted_resource_config = resource_config.clone();
+            return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
+        } else {
+            let filter = Arc::new(TrustedFilter {
+                identity: fresh_id,
+                modules: if resource_mode {
+                    modules
+                } else {
+                    BTreeSet::new()
+                },
+                resources: resource_config.clone(),
+            });
+            trusted_filter = Some(Arc::clone(&filter));
             // A disconnected client can drop the HTTP future while spawn_blocking
             // still commits a lease. Keep the gate through canary accounting.
             let dispatch = Arc::clone(dispatch);
-            let (claimed, current_trusted) = run_blocking(cfg.clone(), move |c| {
+            let claimed = run_blocking(cfg.clone(), move |c| {
                 let _dispatch = dispatch;
                 if !c.queue.claim_may_change(now()) {
-                    return Ok((None, trusted_active));
+                    return Ok(None);
                 }
-                let mut current_trusted = trusted_active;
-                let claimed = c.queue.transact_maybe(|q: &mut QueueState| {
+                let fresh_id = &filter.identity;
+                let wid = fresh_id.worker_id.as_str();
+                let select = |q: &mut QueueState| {
                     let t = now();
-                    current_trusted = q
+                    let current_trusted = q
                         .jobs
                         .values()
                         .filter_map(|job| job.active_lease.as_ref())
                         .filter(|l| l.worker_id == wid && l.expires_at > t)
                         .count() as u64;
-                    let submitters = if !is_static && !c.allow_self_verify {
-                        Some(c.registry.lock().unwrap().submitters.clone())
-                    } else {
-                        None
+                    // Snapshot hints under queue -> registry. Never hold the
+                    // registry across filtering, sidecar reads, or persistence.
+                    let mut active = Active::default();
+                    if c.supports_draft_queue() {
+                        c.draft_queue
+                            .lock()
+                            .unwrap()
+                            .count_active_submitters(&mut active, t);
+                    }
+                    let (submitters, scheduler, keys, affinity) = {
+                        let reg = c.registry.lock().unwrap();
+                        count_trusted_submitters(q, &reg, &mut active, t);
+                        (
+                            reg.submitters.clone(),
+                            reg.scheduler.clone(),
+                            reg.affinity_keys.clone(),
+                            reg.workers
+                                .get(wid)
+                                .map(|w| w.affinity.clone())
+                                .unwrap_or_default(),
+                        )
                     };
-                    let allow_job = |job: &pm_verifier_contract::queue::JobRecord| -> bool {
-                        if !job.resource_eligible(
-                            &wid,
-                            trusted_resource_config
-                                .as_ref()
-                                .map(|(id, _, _)| id.as_str()),
-                            t,
-                        ) {
-                            return false;
-                        }
-                        if !job.required_modules.is_empty()
-                            && (!resource_mode || !job.required_modules.is_subset(&modules))
-                        {
-                            return false;
-                        }
-                        if !job.required_modules.is_empty()
-                            && job.attempt_history.iter().any(|a| {
-                                a.worker_id == wid
-                                    && !a.retry_same_worker
-                                    && a.outcome == Outcome::InfraFault
-                                    && a.failure_class == Some(FailureClass::Environment)
-                            })
-                        {
-                            return false;
-                        }
-                        if c.cap.starts_with("lean4:")
-                            && matches!(trusted_resource_config, Some((_, false, _)))
-                        {
-                            match c.payloads.load_for_job(job) {
-                                Ok(Some(payload)) if !payload.requires_mathlib() => {}
-                                _ => return false,
-                            }
-                        }
-                        let Some(ref map) = submitters else {
-                            return true;
-                        };
-                        let Some(ref worker_member) = member else {
-                            return true;
-                        };
-                        map.get(&job.request.request_id)
-                            .is_none_or(|sub| !sub.eq_ignore_ascii_case(worker_member))
-                    };
+                    let allow_job = |job: &JobRecord| filter.allows(c, job, &submitters, t);
                     let caps = std::slice::from_ref(&c.cap);
                     if !q.claim_has_work_filtered(caps, t, allow_job) {
                         return Ok((None, false));
                     }
-                    c.check_trusted_quarantine(&fresh_id)?;
+                    c.check_trusted_quarantine(fresh_id)?;
+                    let score = |job: &JobRecord| {
+                        let id = &job.request.request_id;
+                        let created = job
+                            .dispatch_deadline()
+                            .map_or(t, |deadline| deadline.saturating_sub(c.max_queue_wait_secs));
+                        scheduler.score(
+                            t,
+                            created,
+                            submitters.get(id).map(String::as_str),
+                            &active,
+                            keys.get(id).map_or(0, |key| affinity.bonus(key, t)),
+                            job.attempt_history
+                                .iter()
+                                .any(|a| a.outcome == Outcome::InfraFault),
+                        )
+                    };
                     let Some(lease) =
-                        q.claim_filtered(&wid, caps, t, c.lease_ttl_secs, allow_job)?
+                        q.claim_best_filtered(wid, caps, t, c.lease_ttl_secs, allow_job, score)?
                     else {
                         return Ok((None, true));
                     };
-                    if let Some((config_id, _, _)) = &trusted_resource_config {
+                    if let Some((config_id, _, _)) = &filter.resources {
                         q.enable_resources_with_ack(&lease, config_id, ack)?;
                         if !resource_mode {
-                            q.start_execution(&lease.request_id, &lease.lease_id, &wid, t)?;
+                            q.start_execution(&lease.request_id, &lease.lease_id, wid, t)?;
                         }
                     }
                     let job = q.status(&lease.request_id)?.request;
@@ -1198,10 +1277,10 @@ pub(crate) async fn claim_once_for_worker_locked(
                     let payload = c.payloads.load_for_job(&q.jobs[&lease.request_id])?;
                     // Filtering can involve disk reads. Validate the generation and
                     // challenge gate before committing the speculative queue change.
-                    let drafts = active_drafts_for_worker(c, &wid, now());
+                    let drafts = active_drafts_for_worker(c, wid, now());
                     let reg = c.registry.lock().unwrap();
                     let current = now();
-                    let Some(w) = reg.workers.get(&wid) else {
+                    let Some(w) = reg.workers.get(wid) else {
                         return Ok((None, false));
                     };
                     if !w.trusted
@@ -1214,29 +1293,45 @@ pub(crate) async fn claim_once_for_worker_locked(
                     }
                     drop(reg);
                     // Payload reads can take time. Check again immediately before save.
-                    c.check_trusted_quarantine(&fresh_id)?;
+                    c.check_trusted_quarantine(fresh_id)?;
                     Ok((Some((job, lease, payload)), true))
-                })?;
-                if let Some((request, lease, _)) = &claimed {
+                };
+                // Publish usage only after a successful save, before another
+                // worker can rank the remaining jobs or reuse a request ID.
+                c.queue.transact_maybe_then(select, |claimed| {
+                    let Some((request, lease, _)) = claimed else {
+                        return;
+                    };
                     let mut reg = c.registry.lock().unwrap();
+                    let id = &request.request_id;
+                    let member = reg.submitters.get(id).cloned();
+                    reg.scheduler
+                        .dispatched(member.as_deref(), lease.acquired_at);
+                    if let Some(key) = reg.affinity_keys.get(id).cloned() {
+                        if let Some(w) = reg.workers.get_mut(wid) {
+                            let hit = w.affinity.bonus(&key, lease.acquired_at) > 0;
+                            w.affinity.record(key, lease.acquired_at);
+                            if hit {
+                                reg.scheduler.affinity_hits =
+                                    reg.scheduler.affinity_hits.saturating_add(1);
+                            }
+                        }
+                    }
                     reg.telemetry
                         .record_claim(&request.request_id, crate::telemetry::now_ms());
-                    if let Some(w) = reg.workers.get_mut(&wid) {
+                    if let Some(w) = reg.workers.get_mut(wid) {
                         if generation.is_none_or(|g| w.capacity_generation == g) {
                             w.touch_active_capacity(now(), RESOURCE_CAPACITY_TTL_SECS);
                         }
-                        if !is_static {
+                        if !fresh_id.is_static {
                             w.first_trusted_epoch_since_canary
                                 .get_or_insert(lease.epoch);
                             w.jobs_since_canary = w.jobs_since_canary.saturating_add(1);
                         }
                     }
-                }
-                Ok((claimed, current_trusted))
+                })
             })
             .await?;
-            // A draft fallback must use the transaction's live lease count too.
-            trusted_active = current_trusted;
 
             if let Some((request, lease, payload_opt)) = claimed {
                 let payload = match payload_opt {
@@ -1263,66 +1358,133 @@ pub(crate) async fn claim_once_for_worker_locked(
     }
 
     // 3. Draft L1 memory queue (for draft_verifier and idle trusted workers).
-    if cfg.supports_draft_queue() {
-        let draft_claimed = {
-            let mut dq = cfg.draft_queue.lock().unwrap();
+    if !cfg.supports_draft_queue() || cfg.draft_queue.lock().unwrap().counts(now()).0 == 0 {
+        return Ok(None);
+    }
+
+    // Re-read durable load only on a real draft fallback. Keep the worker
+    // gate through admission, including if the HTTP future is cancelled.
+    let dispatch = Arc::clone(dispatch);
+    let wid = identity.worker_id.clone();
+    let member = trusted_filter
+        .as_ref()
+        .map_or(identity, |f| &f.identity)
+        .member_id
+        .clone();
+    run_blocking(cfg.clone(), move |c| {
+        let _dispatch = dispatch;
+        let admit = |q: &QueueState| -> Result<_, ApiError> {
+            // A formal job may have arrived since the first scan. Check it
+            // before taking the draft lock, then revalidate the worker gates.
+            let trusted_waiting = admission_cap > 1
+                && !q.jobs.is_empty()
+                && trusted_filter
+                    .as_ref()
+                    .is_some_and(|filter| filter.has_eligible_queued(c, q, now()));
+            let mut dq = c.draft_queue.lock().unwrap();
             let t = now();
-            if !cfg
-                .registry
-                .lock()
-                .unwrap()
-                .workers
-                .get(&identity.worker_id)
-                .is_some_and(|w| {
-                    w.accepts_claim_generation(generation, t)
-                        && !w.dispatch_blocked(t, cfg.canary_interval)
-                })
+            let mut active = Active::default();
+            dq.count_active_submitters(&mut active, t);
+            let trusted_active = q
+                .jobs
+                .values()
+                .filter_map(|j| j.active_lease.as_ref())
+                .filter(|l| l.worker_id == wid && l.expires_at > t)
+                .count() as u64;
+            if c.quarantine
+                .is_identity_quarantined(&wid, member.as_deref())
             {
-                return Ok(None);
+                return Err(ApiError::new(Code::FORBIDDEN, "worker_quarantined"));
             }
-            if let Some((request, lease, payload)) = dq.claim_with_resources_and_cap(
-                &identity.worker_id,
+            let (scheduler, draft_cap) = {
+                let reg = c.registry.lock().unwrap();
+                let Some(w) = reg.workers.get(&wid) else {
+                    return Ok(None);
+                };
+                if !w.accepts_claim_generation(generation, t)
+                    || w.dispatch_blocked(t, c.canary_interval)
+                {
+                    return Ok(None);
+                }
+                count_trusted_submitters(q, &reg, &mut active, t);
+                let cap = scheduler::draft_cap(
+                    admission_cap,
+                    reg.scheduler.trusted_reserved_slots,
+                    w.trusted && trusted_waiting,
+                );
+                (reg.scheduler.clone(), cap)
+            };
+            let claimed = dq.claim_best_with_resources_and_cap(
+                &wid,
                 supports_allow_sorry,
                 resource_config.as_ref().map(|(id, _, _)| id.as_str()),
                 resource_config.as_ref().is_some_and(|(_, m, _)| *m),
                 t,
-                cfg.lease_ttl_secs,
+                c.lease_ttl_secs,
                 admission_cap.saturating_sub(trusted_active),
                 ack,
-            ) {
-                if !resource_mode && resource_config.is_some() {
-                    dq.start_with_ack(
-                        &request.request_id,
-                        &lease.lease_id,
-                        &identity.worker_id,
+                draft_cap,
+                |payload, created, retry| {
+                    Some(scheduler.score(
                         t,
-                        None,
-                    )?;
+                        created,
+                        payload.submitter_member_id.as_deref(),
+                        &active,
+                        0,
+                        retry,
+                    ))
+                },
+            );
+            let (request, lease, payload) = match claimed {
+                Err(_) => {
+                    let mut reg = c.registry.lock().unwrap();
+                    reg.scheduler.draft_headroom_deferrals =
+                        reg.scheduler.draft_headroom_deferrals.saturating_add(1);
+                    return Ok(None);
                 }
-                Some(((request, lease, payload), t))
-            } else {
-                None
+                Ok(None) => return Ok(None),
+                Ok(Some(job)) => job,
+            };
+            if !resource_mode && resource_config.is_some() {
+                dq.start_with_ack(&request.request_id, &lease.lease_id, &wid, t, None)?;
             }
-        };
-        if let Some(((request, lease, payload), claimed_at)) = draft_claimed {
-            let mut reg = cfg.registry.lock().unwrap();
+            let key = AffinityKey::from_payload(&payload);
+            let mut reg = c.registry.lock().unwrap();
+            reg.scheduler
+                .dispatched(dq.active_submitter(&request.request_id), t);
             reg.telemetry
                 .record_claim(&request.request_id, crate::telemetry::now_ms());
-            if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
+            if let Some(w) = reg.workers.get_mut(&wid) {
+                w.affinity.record(key, t);
                 if generation.is_none_or(|g| w.capacity_generation == g) {
-                    w.touch_active_capacity(claimed_at, RESOURCE_CAPACITY_TTL_SECS);
+                    w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 }
             }
-            return Ok(Some(ClaimedDispatch {
+            Ok(Some(ClaimedDispatch {
                 kind: ClaimedKind::Draft,
                 request,
                 lease,
                 payload,
-            }));
+            }))
+        };
+        if c.queue.dispatch_idle() {
+            Ok(admit(&QueueState::default()))
+        } else {
+            c.queue.read(|q| Ok(admit(q)))
         }
-    }
+    })
+    .await?
+}
 
-    Ok(None)
+fn count_trusted_submitters(q: &QueueState, reg: &WorkerRegistry, active: &mut Active, now: u64) {
+    for lease in q
+        .jobs
+        .values()
+        .filter_map(|j| j.active_lease.as_ref())
+        .filter(|l| l.expires_at > now)
+    {
+        active.add(reg.submitters.get(&lease.request_id).map(String::as_str));
+    }
 }
 
 struct WorkerLongPollGuard {
