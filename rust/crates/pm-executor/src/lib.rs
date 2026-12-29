@@ -13,6 +13,8 @@ pub use baseline::{run_baseline_probe, TrustedBaseline};
 pub mod capacity;
 #[cfg(target_os = "linux")]
 pub mod certificate;
+#[cfg(target_os = "linux")]
+pub mod closure;
 pub mod guard;
 mod lean_path;
 #[cfg(target_os = "linux")]

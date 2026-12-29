@@ -707,6 +707,7 @@ version = "4.2.1"
 dependencies = [
  "libc",
  "pm-verifier-contract",
+ "serde",
  "pm-verifier-domain",
  "serde_json",
  "sha2",

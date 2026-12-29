@@ -5,10 +5,10 @@ use super::{
     parse_runner_allowlist_env, parse_runner_max_mem_bytes, parse_sandbox_mode,
     parse_workspace_lock,
     plan::{
-        dispatch_plan, execute_runner, failure_class_for_non_diag, parse_runner_result,
-        validate_lean_plan, validate_runner_plan, LeanPlan, LocalLeanConfig, LocalRunnerConfig,
-        Plan, RemoteLeanPayload, RunnerPlan, DEFAULT_LEAN_MEMORY_MB, DEFAULT_LEAN_TIMEOUT_SECS,
-        MATHLIB_LEAN_MEMORY_MB,
+        dispatch_plan, execute_runner, failure_class_for_closure, failure_class_for_non_diag,
+        parse_runner_result, validate_lean_plan, validate_runner_plan, LeanPlan, LocalLeanConfig,
+        LocalRunnerConfig, Plan, RemoteLeanPayload, RunnerPlan, DEFAULT_LEAN_MEMORY_MB,
+        DEFAULT_LEAN_TIMEOUT_SECS, MATHLIB_LEAN_MEMORY_MB,
     },
     plan_need, resolve_sandbox_policy_with, resolve_worker_id, run_loop, service_config_id, tick,
     Options, SandboxMode, ServiceConfig, ServiceError, ShutdownControl, ShutdownPhase, TickOutcome,
@@ -1950,43 +1950,6 @@ fn lean_threads_use_shared_effective_cpu_budget() {
 }
 
 #[test]
-fn non_diag_lean_failures_preserve_timeout_and_resource_limit_classes() {
-    assert_eq!(
-        failure_class_for_non_diag(
-            Some(ExecutionClass::ResourceLimit),
-            "probe exceeded its time budget"
-        ),
-        FailureClass::Timeout
-    );
-    assert_eq!(
-        failure_class_for_non_diag(
-            Some(ExecutionClass::ResourceLimit),
-            "verification deadline exceeded"
-        ),
-        FailureClass::Timeout
-    );
-    assert_eq!(
-        failure_class_for_non_diag(
-            Some(ExecutionClass::ResourceLimit),
-            "INTERNAL PANIC: out of memory"
-        ),
-        FailureClass::ResourceLimit
-    );
-    assert_eq!(
-        failure_class_for_non_diag(Some(ExecutionClass::Transport), "probe cancelled"),
-        FailureClass::Timeout
-    );
-    assert_eq!(
-        failure_class_for_non_diag(Some(ExecutionClass::EnvFault), "missing lean binary"),
-        FailureClass::Environment
-    );
-    assert_eq!(
-        failure_class_for_non_diag(None, "unknown"),
-        FailureClass::Environment
-    );
-}
-
-#[test]
 fn execute_lean_propagates_threads_unlimited_as_and_resource_failure_classes() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = b"{\"packages\":[]}";
@@ -3106,6 +3069,8 @@ fn tick_permanently_declines_oversized_remote_runner_job_and_uses_runner_minimum
     assert_eq!(ready_mathlib, Some(false));
     assert_eq!(decline_reason.as_deref(), Some("permanent"));
 }
+
+mod lean;
 
 #[path = "resource_http_tests.rs"]
 mod resource_http_tests;

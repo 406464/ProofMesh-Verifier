@@ -43,6 +43,34 @@ pub fn needs_mathlib_in_source<'a>(
     })
 }
 
+/// Conservatively inspect module and consumer Lean source inside closure JSON.
+pub fn closure_needs_mathlib(source: &str) -> bool {
+    fn has_mathlib(src: &str) -> bool {
+        needs_mathlib_in_source(src, std::iter::empty(), true)
+    }
+    serde_json::from_str::<serde_json::Value>(source).is_ok_and(|value| {
+        let Some(doc) = value.as_object() else {
+            return false;
+        };
+        doc.get("policy").and_then(serde_json::Value::as_str) == Some("closure-v1")
+            && (doc
+                .get("modules")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|modules| {
+                    modules.iter().any(|module| {
+                        module
+                            .get("source")
+                            .and_then(serde_json::Value::as_str)
+                            .is_none_or(has_mathlib)
+                    })
+                })
+                || doc
+                    .get("consumer")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(has_mathlib))
+    })
+}
+
 pub const SCHEMA_VERSION: u8 = 1;
 /// Optional completion headers keep v1 receipt JSON readable by strict older servers.
 pub const ELAPSED_MS_HEADER: &str = "x-pm-elapsed-ms";
