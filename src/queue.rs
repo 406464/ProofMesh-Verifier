@@ -178,6 +178,23 @@ pub struct AttemptRecord {
     pub recorded_at: u64,
 }
 
+// Recovery writes this small sentinel inline, even when diagnostics are externalized.
+const LEASE_EXPIRED: &str = "lease_expired";
+
+impl AttemptRecord {
+    fn was_execution_timeout(&self) -> bool {
+        self.outcome == Outcome::InfraFault
+            && self.failure_class == Some(FailureClass::Timeout)
+            && self.detail.as_deref() != Some(LEASE_EXPIRED)
+    }
+}
+
+#[derive(Default)]
+struct RetryPolicy {
+    same_worker: bool,
+    stop_repeated_timeouts: bool,
+}
+
 fn valid_requirements(request: &Request, modules: &BTreeSet<String>) -> bool {
     modules.is_empty()
         || (request.capability == "lean4:l1" && crate::lean::valid_required_modules(modules))
@@ -221,6 +238,14 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
+    /// Original server dispatch deadline, preserved across retries and replays.
+    pub fn dispatch_deadline(&self) -> Option<u64> {
+        match self.dispatch {
+            Some(Dispatch::Deadline(t)) => Some(t),
+            _ => None,
+        }
+    }
+
     fn settled_at(&self) -> Option<u64> {
         match self.state {
             JobState::Queued | JobState::Leased => None,
@@ -650,7 +675,45 @@ impl QueueState {
         capabilities: &[String],
         now: u64,
         lease_ttl: u64,
+        allow: F,
+    ) -> Result<Option<ExecutionLease>, QueueError>
+    where
+        F: FnMut(&JobRecord) -> bool,
+    {
+        self.claim_ranked(worker_id, capabilities, now, lease_ttl, allow, |job| {
+            job.enqueue_seq
+        })
+    }
+
+    /// Score only eligible jobs after reaping. For a common dispatch window,
+    /// earlier deadlines mean earlier creation. Untimed records tie on time.
+    /// BTreeMap visits request IDs in lexical order and min_by_key keeps the first.
+    pub fn claim_best_filtered<F, S>(
+        &mut self,
+        worker_id: &str,
+        capabilities: &[String],
+        now: u64,
+        lease_ttl: u64,
+        allow: F,
+        score: S,
+    ) -> Result<Option<ExecutionLease>, QueueError>
+    where
+        F: FnMut(&JobRecord) -> bool,
+        S: Fn(&JobRecord) -> i64,
+    {
+        self.claim_ranked(worker_id, capabilities, now, lease_ttl, allow, |job| {
+            (std::cmp::Reverse(score(job)), job.dispatch_deadline())
+        })
+    }
+
+    fn claim_ranked<F, K: Ord>(
+        &mut self,
+        worker_id: &str,
+        capabilities: &[String],
+        now: u64,
+        lease_ttl: u64,
         mut allow: F,
+        rank: impl Fn(&JobRecord) -> K,
     ) -> Result<Option<ExecutionLease>, QueueError>
     where
         F: FnMut(&JobRecord) -> bool,
@@ -681,7 +744,7 @@ impl QueueState {
                         || capabilities.iter().any(|c| c == &job.request.capability))
                     && allow(job)
             })
-            .min_by_key(|job| job.enqueue_seq)
+            .min_by_key(|job| rank(job))
             .map(|job| job.request.request_id.clone());
 
         let Some(request_id) = chosen_id else {
@@ -849,6 +912,44 @@ impl QueueState {
         now: u64,
         retry_same_worker: bool,
     ) -> Result<CompleteResult, QueueError> {
+        self.settle(
+            receipt,
+            trust_policy,
+            now,
+            RetryPolicy {
+                same_worker: retry_same_worker,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The server allows one retry after an execution timeout. Keep the
+    /// offline contract and the independent draft queue on their own policies.
+    pub fn complete_trusted(
+        &mut self,
+        receipt: Receipt,
+        trust_policy: &TrustPolicy,
+        now: u64,
+        retry_same_worker: bool,
+    ) -> Result<CompleteResult, QueueError> {
+        self.settle(
+            receipt,
+            trust_policy,
+            now,
+            RetryPolicy {
+                same_worker: retry_same_worker,
+                stop_repeated_timeouts: true,
+            },
+        )
+    }
+
+    fn settle(
+        &mut self,
+        receipt: Receipt,
+        trust_policy: &TrustPolicy,
+        now: u64,
+        retry: RetryPolicy,
+    ) -> Result<CompleteResult, QueueError> {
         receipt.validate()?;
         self.check_clock(now)?;
 
@@ -914,7 +1015,16 @@ impl QueueState {
         if job.resource.as_ref().is_some_and(|r| !r.started) {
             return Err(QueueError::StaleLease(receipt.lease_id.clone()));
         }
-        let will_requeue = receipt.outcome == Outcome::InfraFault
+        // Use only the immediately preceding persisted attempt. Expired leases
+        // share the timeout class but do not establish a second execution.
+        let repeated_timeout = retry.stop_repeated_timeouts
+            && receipt.failure_class == Some(FailureClass::Timeout)
+            && job.attempt_history.last().is_some_and(|previous| {
+                previous.attempt.checked_add(1) == Some(receipt.attempt)
+                    && previous.was_execution_timeout()
+            });
+        let will_requeue = !repeated_timeout
+            && receipt.outcome == Outcome::InfraFault
             && receipt.failure_class != Some(FailureClass::InvalidInput)
             && job.attempts < self.max_attempts;
         if !will_requeue && self.receipts.len() >= MAX_QUEUE_RECEIPTS {
@@ -937,7 +1047,7 @@ impl QueueState {
             outcome: receipt.outcome,
             failure_class: receipt.failure_class,
             detail: receipt.detail.clone(),
-            retry_same_worker: retry_same_worker
+            retry_same_worker: retry.same_worker
                 && !job.required_modules.is_empty()
                 && receipt.outcome == Outcome::InfraFault
                 && receipt.failure_class == Some(FailureClass::Environment),

@@ -59,6 +59,7 @@ pub(super) struct AnnouncedCapacity {
 struct CapacityTrackerState {
     boot_id: String,
     next_seq: u64,
+    tres_config: Option<String>,
     last: Option<AnnouncedCapacity>,
 }
 
@@ -67,6 +68,7 @@ impl Default for CapacityTrackerState {
         Self {
             boot_id: generate_boot_id(),
             next_seq: 0,
+            tres_config: None,
             last: None,
         }
     }
@@ -83,22 +85,46 @@ impl CapacityTracker {
     pub(super) fn begin_announcement(
         &self,
         available_slots: u8,
-        body: Option<&serde_json::Value>,
+        mut body: Option<&mut serde_json::Value>,
     ) -> CapacityAnnouncement {
         let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Negotiate under the same lock that orders reports across slots.
+        if let Some(report) = body.as_deref_mut() {
+            if guard.tres_config.as_deref() != report["config_id"].as_str() {
+                guard.tres_config = None;
+                remove_tres(report);
+            }
+        }
+        if available_slots == 0
+            || guard.last.as_ref().is_some_and(|last| {
+                available_slots < last.available_slots
+                    || body.as_deref().is_some_and(|next| next != &last.body)
+            })
+        {
+            guard.last = None;
+        }
+        Self::next(&mut guard)
+    }
+
+    // Never let a delayed scalar reply overwrite a newer sample or drain.
+    fn begin_upgrade(&self, seq: u64, body: &serde_json::Value) -> Option<CapacityAnnouncement> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.next_seq != seq
+            || body.get("tres").is_none()
+            || guard.tres_config.as_deref() != body["config_id"].as_str()
+        {
+            return None;
+        }
+        guard.last = None;
+        Some(Self::next(&mut guard))
+    }
+
+    fn next(guard: &mut CapacityTrackerState) -> CapacityAnnouncement {
         let seq = guard
             .next_seq
             .checked_add(1)
             .expect("capacity seq overflow");
         guard.next_seq = seq;
-        if available_slots == 0
-            || guard.last.as_ref().is_some_and(|last| {
-                available_slots < last.available_slots
-                    || body.is_some_and(|next| next != &last.body)
-            })
-        {
-            guard.last = None;
-        }
         let header_value = format!("{}:{seq}", guard.boot_id);
         CapacityAnnouncement { seq, header_value }
     }
@@ -127,6 +153,29 @@ impl CapacityTracker {
                 last_sent: sent_at,
             });
         }
+    }
+
+    pub(super) fn reset_negotiation(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.tres_config = None;
+        if let Some(last) = &mut state.last {
+            remove_tres(&mut last.body);
+        }
+    }
+
+    fn negotiate(&self, seq: u64, body: &serde_json::Value, supported: bool) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.next_seq != seq {
+            return;
+        }
+        state.tres_config = if supported {
+            body["config_id"].as_str().map(str::to_owned)
+        } else {
+            if let Some(last) = &mut state.last {
+                remove_tres(&mut last.body);
+            }
+            None
+        };
     }
 
     pub(super) fn clear_positive(&self) {
@@ -219,6 +268,42 @@ pub(super) fn compute_capacity_keepalive_interval(ttl_secs: u64) -> Duration {
     Duration::from_secs(secs)
 }
 
+fn remove_tres(body: &mut serde_json::Value) {
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("tres");
+    }
+}
+
+// Keep the same sequence on rollback so a delayed retry cannot overtake a
+// newer report or drain. Never retry a failed scalar request here.
+fn send_capacity(
+    request: reqwest::blocking::RequestBuilder,
+    mut body: serde_json::Value,
+    tracker: CapacityTracker,
+    seq: u64,
+) -> Result<(CapacityReply, serde_json::Value), ServiceError> {
+    let result = (|| {
+        let mut response = request
+            .try_clone()
+            .ok_or(ServiceError::Transport)?
+            .json(&body)
+            .send()
+            .map_err(transport_error)?;
+        if response.status().as_u16() == 422 && body.get("tres").is_some() {
+            tracker.negotiate(seq, &body, false);
+            remove_tres(&mut body);
+            response = request.json(&body).send().map_err(transport_error)?;
+        }
+        parse_capacity_response(response)
+    })();
+    let supported = result.as_ref().is_ok_and(|reply| reply.tres_supported);
+    tracker.negotiate(seq, &body, supported);
+    if !supported {
+        remove_tres(&mut body);
+    }
+    result.map(|reply| (reply, body))
+}
+
 /// Announces the current local service capacity. This request is also the
 /// protocol negotiation: an old server cannot safely receive a claim because
 /// it may dispatch a probe or honeypot whose timeout changes worker readiness.
@@ -230,32 +315,40 @@ pub(super) fn announce_capacity(
     shutdown: &ShutdownControl,
     retry: &Retry,
 ) -> Result<Option<CapacityReply>, ServiceError> {
-    let body = capacity_payload(cfg, available_slots, reason);
+    let mut body = capacity_payload(cfg, available_slots, reason);
     let clamped_slots = body["available_slots"].as_u64().unwrap_or(0) as u8;
-    let announcement = cfg
+    let had_vector = body.get("tres").is_some();
+    let mut announcement = cfg
         .capacity_tracker
-        .begin_announcement(clamped_slots, Some(&body));
-    let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
-        .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
-        .bearer_auth(&cfg.token)
-        .json(&body);
-    let req = retry.request(req)?;
-    match run_until_force_stop(shutdown, move || {
-        let response = req.send().map_err(transport_error)?;
-        parse_capacity_response(response)
-    }) {
-        InterruptibleOp::Completed(Ok(reply)) => {
-            cfg.capacity_tracker.record_announced(
-                &announcement,
-                body,
-                clamped_slots,
-                Instant::now(),
-            );
-            Ok(Some(reply))
+        .begin_announcement(clamped_slots, Some(&mut body));
+    // A rollback retry inside send_capacity is already a negotiated attempt.
+    // Only upgrade a report that was scalar before its first send.
+    let mut handshake = had_vector && body.get("tres").is_none();
+    loop {
+        let req = scoped_request(client.post(capacity_url(cfg)?), cfg)
+            .header(CAPACITY_SEQ_HEADER, &announcement.header_value)
+            .bearer_auth(&cfg.token);
+        let req = retry.request(req)?;
+        let tracker = cfg.capacity_tracker.clone();
+        let (reply, sent) = match run_until_force_stop(shutdown, move || {
+            send_capacity(req, body, tracker, announcement.seq)
+        }) {
+            InterruptibleOp::Completed(result) => result?,
+            InterruptibleOp::ForceStopped => return Ok(None),
+            InterruptibleOp::Disconnected => return Err(ServiceError::Transport),
+        };
+        if handshake && reply.tres_supported && shutdown.phase() == ShutdownPhase::Running {
+            body = capacity_payload(cfg, available_slots, reason);
+            let Some(upgrade) = cfg.capacity_tracker.begin_upgrade(announcement.seq, &body) else {
+                return Ok(None);
+            };
+            announcement = upgrade;
+            handshake = false;
+            continue;
         }
-        InterruptibleOp::Completed(Err(err)) => Err(err),
-        InterruptibleOp::ForceStopped => Ok(None),
-        InterruptibleOp::Disconnected => Err(ServiceError::Transport),
+        cfg.capacity_tracker
+            .record_announced(&announcement, sent, clamped_slots, Instant::now());
+        return Ok(Some(reply));
     }
 }
 
@@ -346,12 +439,12 @@ impl CapacityKeepaliveLoop {
                     .scope
                     .apply(client.post(self.ka.url.clone()))
                     .header(CAPACITY_SEQ_HEADER, &entry.header_value)
-                    .bearer_auth(token)
-                    .json(&entry.body);
+                    .bearer_auth(token);
                 let req = self.retry.request(req);
+                let tracker = self.ka.tracker.clone();
+                let body = entry.body.clone();
                 match run_until_force_stop(shutdown, move || {
-                    let resp = req?.send().map_err(transport_error)?;
-                    parse_capacity_response(resp)
+                    send_capacity(req?, body, tracker, entry.seq).map(|(reply, _)| reply)
                 }) {
                     InterruptibleOp::ForceStopped => return KeepaliveStep::ForceStopped,
                     op => {
@@ -367,6 +460,7 @@ impl CapacityKeepaliveLoop {
                                 let drain_announcement =
                                     self.ka.tracker.begin_announcement(0, None);
                                 let mut drain_body = entry.body.clone();
+                                remove_tres(&mut drain_body);
                                 drain_body["available_slots"] = json!(0);
                                 drain_body["reason"] = json!("draining");
                                 let drain_req = self

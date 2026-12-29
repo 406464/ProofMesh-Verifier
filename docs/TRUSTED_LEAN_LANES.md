@@ -57,7 +57,7 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 ### 持久队列（受信 L1 与五个专用档位）
 
 - **租约 TTL 与续租**：服务端通过 `PM_VERIFY_LEASE_TTL_SECS` 配置租约时长（默认 `120` 秒，范围 `5–3600`）。Worker 默认按 `(ttl / 3).clamp(1, 40).min(ttl - 1)` 自动周期性调用 `POST /v1/renew` 续租，也可通过 `--renew-secs` 或 `PM_VERIFY_RENEW_SECS` 在 `1–60` 秒内显式指定；长任务依靠自动续租保活，无需盲目拉大 TTL。`POST /v1/complete` 期间保持 `10s` 独立超时续约客户端活跃以保护短 TTL 租约。
-- **尝试上限与 `InfraFault` 重排**：持久队列沿用 `QueueStore` 默认 `max_attempts = 3`（协议范围 `1–32`；离线 `pm-verifier-contract serve` 可用 `--max-attempts` 调整，`pm-verifier-server` 当前不提供环境变量覆盖）。每次 `InfraFault` 回执（`resource_limit` / `timeout` / `environment`）消耗一次尝试：`attempts < max_attempts` 时清空租约回到 `queued` 并返回 `requeued`；达到 `max_attempts` 的当次尝试不再重排，直接按终态 `completed` 落盘并签发该故障回执。
+- **尝试上限与 `InfraFault` 重排**。持久队列默认允许 3 次尝试（范围 1–32，离线服务可通过 `--max-attempts` 调整）。每次执行故障消耗一次尝试。正式服务收到同一作业连续两次执行超时回执后，直接签发第二次的 `infra_fault / timeout` 回执，保留两次记录，不判定证明失败。租约过期和其他故障会打断连续计数。首次超时、资源不足和环境故障仍在剩余尝试与派发期限内重排。无效输入直接结束。草稿和离线队列保持原有重试规则。
 - **租约过期回收**。服务启动时检查一次，此后每隔租期与 30 秒中较短的一段时间检查一次，领取也会触发回收。租约满足 `expires_at <= now` 时，`attempt_history` 追加一条 `infra_fault` / `timeout`（`detail="lease_expired"`）。若尝试与派发期限都有余量，则回到 `queued`，下一次领取换发 `epoch` 和 `lease_id`。否则进入 `exhausted`。离线队列继续支持主动调用 `POST /v1/reap`。
 - **执行前资源退回**。在 `POST /v1/start` 之前成功调用 `POST /v1/decline` 会退还本次尝试并重新排队。其他合格节点可立即接手。开始执行后不得退回，执行期故障走回执。
   - `temporary` 让当前 Worker 对该任务退避 30 秒，清零连续永久退回次数，保留已排除的配置。
@@ -82,7 +82,7 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 ### PAT 节点冷却与负向金丝雀
 
 - 非静态 PAT 节点发生环境类故障会触发冷却：首次 `15` 秒，连续 `>= 2` 次 `300` 秒；任务预算故障（`resource_limit` / `timeout`）记录统计但不会重置节点的 `ready` / `trusted_ready` 状态。
-- 负向金丝雀默认每完成 `PM_VERIFY_CANARY_INTERVAL=10` 项任务触发一次（`0` 关闭），从实证语料或内置种子生成 `sorry_injection` / `forbidden_axiom` / `type_mismatch` 三类必败样本。任何节点误报 `passed` 会被 `0ms` 内存+磁盘（`quarantined.json`）隔离并异步回调 Host `POST /internal/verifiers/quarantine`。
+- 负向金丝雀的间隔上限由 `PM_VERIFY_CANARY_INTERVAL` 设置（默认 10，设为 0 关闭）。每次通过后，在上限的一半（向上取整）到上限之间随机选取下次阈值。受信任务在派发时计数，草稿在符合条件的终态结算时计数。达到阈值后，下一个空闲槽位优先领取金丝雀。已有任务可继续执行，通过检查前暂停派发新业务任务。金丝雀从实证语料或内置种子生成 `sorry_injection` / `forbidden_axiom` / `type_mismatch` 三类必败样本。任何节点误报 `passed` 会被 `0ms` 内存+磁盘（`quarantined.json`）隔离并异步回调 Host `POST /internal/verifiers/quarantine`。
 
 ## 与 Host 的责任划分
 
@@ -96,6 +96,7 @@ PM_VERIFY_TOOLKIT_REPO=/srv/goldbach-proofs
 
 完整准入算法、内存断路器与 Personal 模式说明以 [RESOURCE_BUDGET.md](RESOURCE_BUDGET.md) 和 [deploy/README.md](../deploy/README.md#resource-protocol-v1) 为准，核心约束摘要如下：
 
+- **并发与锁**：未协商容量的 Worker 同时只能持有一份租约。协商后，受信任务可以占满 `max_slots` 和 `available_slots` 两者中的较小值。统一 L1 池的草稿、探针和金丝雀与受信任务共用槽位。普通校验使用工作区共享锁，模块构建使用独占锁，同一缓存目录的 overlay 暂存也会串行执行。等锁时间计入超时。共用一个工作区的专用构建节点可设置 `PM_VERIFY_MAX_CONCURRENCY=1`。
 - **地址空间与内存**：执行器不再根据物理内存给 Lean 设置固定 `RLIMIT_AS`（沿用进程既有地址空间限制），物理内存由 Lean `-M` 堆上限与容器 cgroup 约束；外部 Lab Runner 仍单独强制 `RLIMIT_AS`（`PM_VERIFY_RUNNER_MAX_MEM_BYTES`，默认 `4 GiB`，允许 `64 MiB–64 GiB`）。
 - **Lean 超时与堆**：默认超时 `180` 秒（`PM_VERIFY_LEAN_TIMEOUT_SECS`，范围 `1–600`）。普通任务默认堆 `1024 MiB`；允许导入含 `Mathlib`（或子模块，或导入元数据缺失）时默认至少 `8192 MiB`，显式配置更小会被拒绝；`PM_VERIFY_LEAN_MEMORY_MB` 允许 `256–32768`。
 - **Lean 线程**：默认按有效 CPU 配额（进程亲和性与可见祖先 cgroup 配额交集）向上取整并封顶 `16`；显式 `PM_VERIFY_LEAN_THREADS` 允许 `1–64` 且不得超过可分配线程数。

@@ -58,19 +58,167 @@ cgroup memory limit govern physical resource use. Separate Worker processes
 sharing an unpartitioned cgroup cannot share this in-process ledger safely.
 Assign separate cgroup quotas or split the budget explicitly between processes.
 
-Service workers can report multiple slots. The legacy claim protocol admits
-one active lease. For resource claims, the server subtracts live leases from
-the current sampled limit. A worker may hold one trusted lease at a time.
-Only the shared `lean4:l1` pool can fill additional slots with drafts.
+Trusted Service workers can fill every admitted slot with formal work. Without a
+`/v1/capacity` report, `/v1/claim` admits one live lease per worker. After
+negotiation, both claim endpoints use the smaller of `max_slots` and the
+reported `available_slots` as the limit on simultaneous leases. A reduction
+leaves existing leases intact and blocks new work until usage falls below
+the new limit. A paused or expired report stops new admissions.
+
+Trusted leases, drafts (only in the shared `lean4:l1` pool), and synthetic
+probes or canaries each occupy one slot, including before `/v1/start`. For
+PAT workers, each trusted dispatch advances the canary counter. When a
+challenge is due, the next free slot goes to the challenge. Existing jobs
+can finish, but new trusted jobs and drafts wait for the challenge to pass.
 
 `GET /v1/stats` reports both worker and pool availability. The configured
 `total_slots` and `max_concurrency` describe ceilings. Use
 `available_trusted_slots` for formal work and `available_draft_slots` for
 drafts. These counts overlap. The combined `available_slots` sums the larger
-of the two counts on each worker. For example, with two admitted slots and one
-trusted lease, an L1 worker has zero trusted and one draft slot free. A
-`lean4:l1-glue` worker has zero of each. Job-specific requirements such as
-imports and submitter identity still apply at claim time.
+of the two counts on each worker. With two admitted slots and one trusted
+lease, a ready trusted L1 worker can take one more trusted job or one draft.
+A `lean4:l1-glue` worker can take one more trusted job. Job-specific
+requirements such as imports and submitter identity still apply at claim time.
+
+### CPU and memory admission (TRES)
+
+Service adds an optional `tres` object to `POST /v1/capacity`. For example,
+a worker with eight CPUs and 16 GiB of memory might report the following.
+
+```json
+{
+  "protocol": 1,
+  "config_id": "worker-123",
+  "reason": "ready",
+  "mathlib": true,
+  "max_slots": 4,
+  "available_slots": 4,
+  "tres": {
+    "cpu_millis_total": 8000,
+    "cpu_millis_available": 6000,
+    "mem_mib_total": 16384,
+    "mem_mib_available": 8192
+  }
+}
+```
+
+One CPU is 1,000 millicores. Both totals must be positive. Availability
+may be zero and cannot exceed its total. An explicit `null` or incomplete
+object is rejected. Omitting `tres` restores scalar slot admission. Expiry
+clears the vector and stops new admissions until the worker reports again.
+
+Workers begin with a scalar v1 report. When the server replies with
+`"tres_supported": true`, the worker sends a fresh vector report with the
+next sequence and waits for its acknowledgement before the first claim.
+Changing configuration or losing the connection resets
+negotiation. If a server rollback causes HTTP 422 on a vector report, the
+worker retries once without the vector, preserving the report sequence.
+Older servers can continue to serve scalar workers throughout a rollout.
+
+The worker uses its sampled budget and subtracts local reservations.
+A hold for an unanswered claim still limits local concurrency, but its
+resources remain available to that poll. For each dimension the server
+takes the smaller of two balances, flooring each at zero.
+
+- Total capacity minus all live lease demand.
+- Reported availability minus demand from live leases still awaiting
+  `/v1/start` or started since the report.
+
+A report from another slot cannot erase an in-flight grant. Only a new
+sample after start can cover that lease. Declined or expired leases stop
+counting immediately.
+
+Replaying the same boot ID and sequence as a keepalive cannot replenish
+either balance. Slot limits, mandatory challenges, and local execution
+checks still apply.
+
+The server estimates demand from the Lean payload and attempt history.
+The heavy class takes precedence. Each duration is capped at the lease TTL.
+
+| Work | Millicores | MiB | Estimated seconds |
+| --- | ---: | ---: | ---: |
+| L1 or Draft with only Init and no required modules | 1,000 | 1,024 | 60 |
+| Mathlib or any required modules | 1,000 | 6,144 | 180 |
+| L2, L1 glue, or a retry after `resource_limit` | 1,000 | 12,288 | 300 |
+
+Hosts can supply `"resource_hint": {"cpu_millis": 2000, "mem_mib": 8192, "est_duration_secs": 90}`
+on `POST /v1/enqueue-lean`. All three fields must be positive integers.
+The respective maxima are 64,000 millicores, 1,048,576 MiB and 3,600 seconds.
+A hint replaces the defaults, subject to the TTL cap and a heavy minimum
+after a resource-limit failure. Only a hint can require more than one CPU.
+The server keeps hints in memory and rejects conflicting live replays.
+Worker payloads, Lean sidecars and `queue.json` retain their original formats.
+After restart, recovered jobs use the default estimates, even on replay.
+
+### Backfill reservations
+
+With TRES enabled, the scheduler skips jobs the worker cannot run even
+when idle. This includes jobs that fail identity, module, Mathlib or
+retry checks. The highest-ranked remaining job runs immediately if it fits.
+Otherwise, the scheduler orders active leases by expected finish and adds
+back their CPU and memory until both would suffice. The resulting time
+is the reserved start. Expected finish is the earlier of lease expiry and
+acquisition time plus the estimated duration. Renewing a lease does not
+restart the estimate. While the same eligible Trusted job remains blocked,
+the worker keeps the earlier of its reserved start and the new forecast.
+A larger local reservation for a Draft cannot move that deadline later.
+The reservation ends when it expires, the head changes, or the job leaves
+the queue, becomes ineligible, or fits immediately.
+
+A lower-ranked job can use spare capacity only if it fits now and its
+estimated finish is at or before the reserved start. The same deadline
+applies to Draft fallback, even with Trusted slot headroom disabled.
+For example, if an 8 GiB lease on a 16 GiB worker should finish in 90
+seconds, a waiting 12 GiB job allows a 30-second, 1 GiB check to backfill.
+A 180-second check waits. If no release can cover the shortfall, the worker
+waits for a capacity update or a lease to settle. Estimates do not enforce
+execution timeouts. Overdue leases stay charged until settlement or expiry.
+
+`GET /v1/stats` includes the last live `tres` report on each reporting
+worker. Slot counts remain scalar. The `scheduler` counters
+`backfill_dispatches` and `backfill_reservations` count jobs dispatched
+under a reservation and scheduling attempts that left capacity idle for
+the waiting job, respectively. Both reset on server restart.
+
+### Queue priority and Trusted headroom
+
+In the shared L1 pool, eligible Trusted work gets first choice. Before
+admitting a draft, a Trusted worker with two or more slots checks again for
+queued formal jobs it can run. If any qualify, the worker limits concurrent
+drafts to its admission limit minus `PM_VERIFY_TRUSTED_RESERVED_SLOTS`
+(default 1, set to 0 to disable), leaving room for at least one draft.
+A job that requires a missing module, needs unavailable Mathlib support,
+or would violate the self-verification rule reserves no slots on that worker.
+When no eligible formal jobs remain, drafts can use all available slots.
+Existing leases keep their slots.
+
+`available_draft_slots` reports spare L1 capacity **before reservation** at
+both worker and pool level. For example, a two-slot Trusted worker with
+one running draft reports one spare slot even when the reservation prevents
+a second draft. The `scheduler` object in `/v1/stats` reports
+`trusted_reserved_slots`, `draft_headroom_deferrals` (otherwise eligible
+claim attempts blocked by reservation), `affinity_hits` (Trusted leases with
+a warm match), and `fairshare_tracked_submitters`. Counters, dispatch usage
+and worker cache history reset on server restart.
+
+Within each queue, wait time earns 10 points per second. FairShare adds
+`2000 / (1 + live leases + recent dispatches)` across both queues, with a
+five-minute dispatch half-life. Missing member IDs share the anonymous
+bucket. An infrastructure retry gains 500 points. Trusted jobs can earn
+up to 800 points for matching modules or targets on the claiming worker,
+fading to zero over ten minutes. A cold worker can always take eligible work.
+
+At ten minutes, jobs take equal top priority. Ties go to the oldest job,
+then the lexicographically smallest request ID. Formal age uses the original
+dispatch deadline minus the configured queue wait window. Changing that
+window on restart can shift estimated ages for pending jobs. Stored deadlines
+and lease expiry are unaffected.
+
+Ordinary Lean checks take a shared workspace lock. Module builds take an
+exclusive lock on that workspace, and overlay preparation serializes staging
+per cache root. Lock waits consume the execution timeout. For a dedicated
+build worker sharing one workspace, set `PM_VERIFY_MAX_CONCURRENCY=1` to
+avoid queuing multiple builds behind the same lock.
 
 Personal uses the existing Host claim and completion protocol. If resources
 shrink after a Personal claim but before execution, it leaves the lease

@@ -10,17 +10,22 @@ use crate::{
     canary::{CanaryEngine, CanaryKind},
     payload::LeanPayload,
     quarantine::QuarantineStore,
+    scheduler::{Affinity, JobHints, Scheduler, TresBudget, TrustedReservation},
     telemetry::{
         kb_to_mb, TelemetryTracker, CHRONIC_RECENT_MIN_ENV_FAULTS, CHRONIC_RECENT_MIN_SAMPLES,
         CHRONIC_RECENT_WINDOW, CHRONIC_ZERO_PASS_ENV_FAULTS,
     },
 };
 use pm_verifier_contract::protocol::{
-    format_lease_id, ExecutionLease, FailureClass, Outcome, Request,
+    format_lease_id, ExecutionLease, FailureClass, Outcome, Request, WorkerTres,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Weak},
+};
+use tokio::sync::Mutex as DispatchMutex;
 
 pub const MAX_WORKERS: usize = 2_048;
 pub const WORKER_ONLINE_WINDOW_SECS: u64 = 120;
@@ -117,6 +122,7 @@ impl CompatBinding {
 
 #[derive(Default)]
 pub struct WorkerState {
+    pub affinity: Affinity,
     /// Reject accidental resubmission of a recently assigned claim ID.
     pub recent_claims: VecDeque<[u8; 32]>,
     pub member_id: Option<String>,
@@ -129,6 +135,9 @@ pub struct WorkerState {
     pub trusted_ready: bool,
     pub canary_verified: bool,
     pub jobs_since_canary: u64,
+    /// Durable epochs increase on dispatch. A late decline from before the
+    /// last successful canary must not refund a job in the new interval.
+    pub first_trusted_epoch_since_canary: Option<u64>,
     pub canary_passed: u64,
     pub canary_failed: u64,
     pub next_canary_idx: usize,
@@ -149,13 +158,18 @@ pub struct WorkerState {
     /// Latest authenticated native capacity report. Expired reports fail closed.
     pub capacity_config_id: Option<String>,
     pub capacity_mathlib: bool,
+    pub capacity_tres: Option<WorkerTres>,
+    /// Lease IDs in the current report generation, including pre-start grants.
+    pub grants_since_report: BTreeSet<String>,
+    /// A poll on another slot can report before these leases reach the worker.
+    pub unstarted_grants: BTreeSet<String>,
+    pub trusted_reservation: Option<TrustedReservation>,
     pub capacity_available_slots: u8,
     pub capacity_max_slots: u8,
     pub capacity_generation: u64,
     pub capacity_notify: std::sync::Arc<tokio::sync::Notify>,
-    /// Short claim gate. It serializes the queue transaction only, so it does
-    /// not serialize active executions on a multi-slot Worker.
-    pub dispatch: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Serialize admission, capacity changes and settlement, never execution.
+    pub dispatch: Arc<DispatchMutex<()>>,
     /// Compatibility observation flag for older diagnostics. It no longer
     /// gates dispatch and therefore is not a capacity semaphore.
     pub capacity_claimed: bool,
@@ -200,6 +214,16 @@ impl WorkerState {
         }
     }
 
+    // Call after reaping expired challenges. An unclaimed retry can recover
+    // its existing challenge without allocating another lease.
+    pub fn active_jobs_for_worker(&self, trusted: u64, draft: u64) -> u64 {
+        let synthetic = self
+            .synthetic
+            .as_ref()
+            .is_some_and(|s| s.claimed || s.started);
+        trusted + draft + u64::from(synthetic)
+    }
+
     pub fn next_canary_threshold(canary_interval: u64) -> u64 {
         if canary_interval == 0 {
             return 0;
@@ -218,10 +242,14 @@ impl WorkerState {
         interval > 0 && (!self.canary_verified || self.jobs_since_canary >= threshold)
     }
 
-    // A pending challenge or legacy binding blocks new business leases even
-    // if the resource report still admits more work.
-    fn dispatch_blocked(&self, now: u64, canary_interval: u64) -> bool {
-        self.compat.is_some()
+    // Recheck health and challenge eligibility at the point of dispatch.
+    // Draft-only identities do not need trusted readiness.
+    pub fn dispatch_blocked(&self, now: u64, canary_interval: u64) -> bool {
+        self.is_cooling(now)
+            || self.is_chronically_degraded()
+            || !self.ready
+            || (self.trusted && !self.trusted_ready)
+            || self.compat.is_some()
             || self.synthetic.is_some()
             || self.synthetic_retry_until > now
             || self
@@ -245,9 +273,42 @@ impl WorkerState {
         self.last_seen > 0 && now.saturating_sub(self.last_seen) < WORKER_ONLINE_WINDOW_SECS
     }
 
+    pub fn record_grant(
+        &mut self,
+        budget: Option<&TresBudget>,
+        lease: &ExecutionLease,
+        awaits_start: bool,
+    ) {
+        if let Some(budget) = budget {
+            // The admission scan charges only live leases. Drop settled or
+            // expired IDs before adding another grant to either bounded set.
+            self.unstarted_grants
+                .retain(|id| budget.live_grants.contains(id));
+            self.grants_since_report.clone_from(&budget.live_grants);
+            self.grants_since_report.insert(lease.lease_id.clone());
+            if awaits_start {
+                self.unstarted_grants.insert(lease.lease_id.clone());
+            }
+        }
+    }
+
+    pub fn forget_grant(&mut self, lease_id: &str) {
+        self.unstarted_grants.remove(lease_id);
+        self.grants_since_report.remove(lease_id);
+    }
+
+    fn expire_tres(&mut self, now: u64) {
+        if self.capacity_expires_at <= now && self.capacity_tres.take().is_some() {
+            // A late lease renewal must not resurrect this report as scalar capacity.
+            self.capacity_available_slots = 0;
+            self.trusted_reservation = None;
+        }
+    }
+
     /// Keep active capacity alive while a worker is executing/renewing a leased job.
     pub fn touch_active_capacity(&mut self, now: u64, ttl_secs: u64) {
         self.last_seen = now;
+        self.expire_tres(now);
         if self.capacity_config_id.is_some() && self.capacity_available_slots > 0 {
             self.capacity_expires_at = self.capacity_expires_at.max(now.saturating_add(ttl_secs));
         }
@@ -366,22 +427,51 @@ impl WorkerState {
 #[derive(Default)]
 pub struct WorkerRegistry {
     pub workers: HashMap<String, WorkerState>,
+    // A completion can arrive before registration after a restart. A replay
+    // must share the gate with a first claim without creating an online worker.
+    pending_dispatch: HashMap<String, Weak<DispatchMutex<()>>>,
     pub canary: CanaryEngine,
     /// `request_id -> submitter_member_id` for anti-self-verification.
     pub submitters: HashMap<String, String>,
     pub declined_synthetic: HashMap<(String, String, String), u64>,
     pub telemetry: TelemetryTracker,
+    pub scheduler: Scheduler,
+    /// Lean sidecar hints share the lifetime and bound of the durable job map.
+    pub job_hints: HashMap<String, JobHints>,
 }
 
 impl WorkerRegistry {
+    pub fn dispatch_gate(&mut self, worker_id: &str) -> Arc<DispatchMutex<()>> {
+        if let Some(w) = self.workers.get(worker_id) {
+            return Arc::clone(&w.dispatch);
+        }
+        if let Some(gate) = self.pending_dispatch.get(worker_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        self.pending_dispatch
+            .retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(DispatchMutex::new(()));
+        self.pending_dispatch
+            .insert(worker_id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
     pub fn reap(&mut self, now: u64) {
         self.declined_synthetic.retain(|_, expires| *expires > now);
         for w in self.workers.values_mut() {
+            w.expire_tres(now);
+            if w.trusted_reservation
+                .as_ref()
+                .is_some_and(|r| r.until <= now)
+            {
+                w.trusted_reservation = None;
+            }
             if w.synthetic
                 .as_ref()
                 .is_some_and(|s| s.lease.expires_at <= now)
             {
                 let expired = w.synthetic.take().unwrap();
+                w.forget_grant(&expired.lease.lease_id);
                 if !expired.started {
                     if matches!(expired.kind, SyntheticKind::Canary { .. }) {
                         w.next_canary_idx = w.next_canary_idx.saturating_sub(1);
@@ -413,7 +503,9 @@ impl WorkerRegistry {
             }
         }
         self.workers.retain(|_, w| {
-            w.is_static
+            // Do not replace a gate while it has a holder or waiters.
+            Arc::strong_count(&w.dispatch) > 1
+                || w.is_static
                 || w.synthetic.is_some()
                 || w.compat.is_some()
                 || now.saturating_sub(w.last_seen) < WORKER_RETAIN_SECS
@@ -428,6 +520,11 @@ impl WorkerRegistry {
             .workers
             .entry(identity.worker_id.clone())
             .or_insert_with(|| WorkerState {
+                dispatch: self
+                    .pending_dispatch
+                    .remove(&identity.worker_id)
+                    .and_then(|gate| gate.upgrade())
+                    .unwrap_or_default(),
                 is_static: identity.is_static,
                 ready: identity.is_static,
                 trusted_ready: identity.is_static,
@@ -442,6 +539,7 @@ impl WorkerRegistry {
         // Live demotion immediately revokes trusted readiness.
         if !identity.trusted {
             w.trusted_ready = false;
+            w.trusted_reservation = None;
         }
         w.trusted = identity.trusted;
         w.last_seen = now;
@@ -513,6 +611,7 @@ impl WorkerRegistry {
             required_modules: Default::default(),
             target_module: None,
             allow_sorry: false,
+            resource_hint: None,
             submitter_member_id: None,
         };
         SyntheticJob {
@@ -573,8 +672,38 @@ impl WorkerRegistry {
         }
     }
 
+    pub fn forget_exhausted(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.job_hints.remove(id);
+        }
+        // Both queue scans visit request IDs in BTreeMap order.
+        for w in self.workers.values_mut() {
+            if w.trusted_reservation
+                .as_ref()
+                .is_some_and(|r| ids.binary_search(&r.request_id).is_ok())
+            {
+                w.trusted_reservation = None;
+            }
+        }
+    }
+
+    pub fn clear_reservations_for(&mut self, request_id: &str) {
+        for w in self.workers.values_mut() {
+            if w.trusted_reservation
+                .as_ref()
+                .is_some_and(|r| r.request_id == request_id)
+            {
+                w.trusted_reservation = None;
+            }
+        }
+    }
+
     pub fn remove_submitter(&mut self, request_id: &str) {
         self.submitters.remove(request_id);
+        self.job_hints.remove(request_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -630,19 +759,18 @@ impl WorkerRegistry {
             let ready = !quarantined && !degraded && !cooling && !probing && resource_slots > 0;
             let trusted_dispatch = online && ready && w.trusted;
 
-            let trusted_active = trusted_active_by_worker.get(wid).copied().unwrap_or(0);
-            let active_jobs = trusted_active
-                + draft_active_by_worker.get(wid).copied().unwrap_or(0)
-                + u64::from(w.synthetic.is_some());
+            let active_jobs = w.active_jobs_for_worker(
+                trusted_active_by_worker.get(wid).copied().unwrap_or(0),
+                draft_active_by_worker.get(wid).copied().unwrap_or(0),
+            );
 
             let spare = if ready && online && !w.dispatch_blocked(now, canary_interval) {
                 u64::from(resource_slots).saturating_sub(active_jobs)
             } else {
                 0
             };
-            // The durable queue permits one live trusted lease per worker.
-            // L1 drafts share the same slots, so count the union per worker.
-            let trusted_free = u64::from(trusted_dispatch && trusted_active == 0 && spare > 0);
+            // Trusted work and L1 drafts share the same spare slots.
+            let trusted_free = if trusted_dispatch { spare } else { 0 };
             let draft_free = if is_l1_pool { spare } else { 0 };
             let available = trusted_free.max(draft_free);
             available_slots += available;
@@ -750,6 +878,9 @@ impl WorkerRegistry {
                 "quarantine_reason": q_rec.as_ref().map(|r| r.reason.as_str()),
                 "last_seen": w.last_seen,
             });
+            if let Some(tres) = w.capacity_tres.filter(|_| w.has_live_capacity(now)) {
+                row["tres"] = json!(tres);
+            }
             if !effective_kinds.is_empty() {
                 row["effective_kinds"] = json!(effective_kinds);
             }
@@ -805,6 +936,14 @@ impl WorkerRegistry {
         let queued_total = trusted_queued.saturating_add(draft_queued);
         let leased_total = trusted_leased.saturating_add(draft_leased);
         let mut payload = json!({
+            "scheduler": {
+                "fairshare_tracked_submitters": self.scheduler.tracked_submitters(),
+                "backfill_dispatches": self.scheduler.backfill_dispatches,
+                "backfill_reservations": self.scheduler.backfill_reservations,
+                "affinity_hits": self.scheduler.affinity_hits,
+                "draft_headroom_deferrals": self.scheduler.draft_headroom_deferrals,
+                "trusted_reserved_slots": self.scheduler.trusted_reserved_slots,
+            },
             "online_workers": online_workers,
             "total_workers": workers_json.len() as u64,
             "trusted_workers": trusted_workers,

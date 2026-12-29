@@ -1,5 +1,32 @@
 use super::*;
-use std::sync::Arc;
+
+#[test]
+fn dispatch_gate_survives_registration_and_reaping_while_held() {
+    let mut registry = WorkerRegistry::default();
+    let identity = WorkerIdentity {
+        worker_id: "worker".into(),
+        raw_pat_hash: None,
+        member_id: Some("member".into()),
+        is_static: false,
+        trusted: true,
+    };
+    let id = &identity.worker_id;
+    let guard = registry.dispatch_gate(id).try_lock_owned().unwrap();
+    assert!(registry.workers.is_empty());
+    assert!(registry.dispatch_gate(id).try_lock().is_err());
+    assert!(registry
+        .touch(&identity, 1)
+        .unwrap()
+        .dispatch
+        .try_lock()
+        .is_err());
+
+    registry.reap(1 + WORKER_RETAIN_SECS);
+    assert!(registry.dispatch_gate(id).try_lock().is_err());
+    drop(guard);
+    registry.reap(1 + WORKER_RETAIN_SECS);
+    assert!(registry.workers.is_empty());
+}
 
 #[test]
 fn stats_account_for_multiple_worker_slots_and_busy_leases() {
@@ -44,7 +71,9 @@ fn stats_account_for_multiple_worker_slots_and_busy_leases() {
     assert_eq!(row["total_slots"], 4);
     assert_eq!(row["busy_slots"], 2);
     assert_eq!(row["available_slots"], 2);
-    assert_eq!(row["available_trusted_slots"], 0);
+    assert_eq!(row["available_trusted_slots"], 2);
+    assert_eq!(payload["available_trusted_slots"], 2);
+    assert_eq!(payload["available_slots"], 2);
     assert_eq!(row["available_draft_slots"], 2);
 }
 
