@@ -68,6 +68,7 @@ pub fn resolve_lean_threads(
 /// Conservative import detection shared by local, remote, and Personal paths.
 pub fn needs_mathlib(source: &str, imports: &[String], metadata_known: bool) -> bool {
     pm_verifier_contract::protocol::needs_mathlib_in_source(source, imports, metadata_known)
+        || pm_verifier_contract::protocol::closure_needs_mathlib(source)
 }
 
 pub const DEFAULT_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";

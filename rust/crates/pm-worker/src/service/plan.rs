@@ -364,6 +364,7 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         } else {
             !plan.allow_sorry && cfg.specialized.as_ref().is_some_and(|s| s.lane == lane)
         })
+        && (lane != LeanLane::Closure || cfg.capability.as_deref() == Some("lean4:closure-v1"))
         && cfg
             .capability
             .as_deref()
@@ -380,94 +381,6 @@ pub(super) fn validate_lean_plan(plan: &LeanPlan, request: &Request, cfg: &Servi
         && (MIN_LEAN_THREADS..=MAX_LEAN_THREADS).contains(&plan.threads)
         && (!plan.mathlib_required || plan.memory_mb >= MATHLIB_LEAN_MEMORY_MB)
         && hex::encode(Sha256::digest(plan.source.as_bytes())) == request.content_sha256
-}
-
-pub(super) fn failure_class_for_non_diag(
-    class: Option<ExecutionClass>,
-    diagnostic: &str,
-) -> FailureClass {
-    match class {
-        // Source/proof diagnostics must remain terminal input failures even if
-        // a future caller reaches this non-diagnostic fallback.
-        Some(ExecutionClass::LeanDiag) => FailureClass::ProofRejected,
-        Some(ExecutionClass::ResourceLimit) => {
-            if diagnostic.contains("time budget") || diagnostic.contains("deadline exceeded") {
-                FailureClass::Timeout
-            } else {
-                FailureClass::ResourceLimit
-            }
-        }
-        Some(ExecutionClass::Transport) => FailureClass::Timeout,
-        _ => FailureClass::Environment,
-    }
-}
-
-fn detail_from_diagnostic(diag: &str) -> Option<String> {
-    let trimmed = diag.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.len() <= MAX_DETAIL_LEN {
-        return Some(trimmed.to_owned());
-    }
-    let mut end = MAX_DETAIL_LEN;
-    while end > 0 && !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(trimmed[..end].to_owned())
-}
-
-fn check_required(
-    verifier: &Verifier<'_>,
-    required: &[&str],
-    stop: &AtomicBool,
-) -> Result<(), (FailureClass, BTreeSet<String>)> {
-    let start = Instant::now();
-    let probe_imports = |chunk: &[&str]| {
-        let timeout = verifier.limits.timeout.saturating_sub(start.elapsed());
-        if timeout.is_zero() {
-            return Err(FailureClass::Timeout);
-        }
-        let probe = Verifier {
-            lean: verifier.lean,
-            lake: verifier.lake,
-            directory: verifier.directory,
-            workspace_lock: verifier.workspace_lock,
-            baseline: verifier.baseline,
-            memory_mb: verifier.memory_mb,
-            threads: verifier.threads,
-            limits: Limits {
-                timeout,
-                ..verifier.limits
-            },
-            sandbox: verifier.sandbox.clone(),
-        };
-        probe
-            .check_environment_diagnostic(chunk, stop)
-            .map(|_| ())
-            .map_err(|(class, diagnostic)| failure_class_for_non_diag(Some(class), &diagnostic))
-    };
-    for chunk in required.chunks(pm_executor::guard::MAX_COMMUNITY_IMPORTS) {
-        if let Err(class) = probe_imports(chunk) {
-            let mut missing = BTreeSet::new();
-            if class == FailureClass::Environment {
-                // A broken combination is not evidence against any one import.
-                // Isolate only the failed chunk within the original deadline.
-                for &name in chunk {
-                    if chunk.len() > 1 {
-                        match probe_imports(&[name]) {
-                            Ok(()) => continue,
-                            Err(FailureClass::Environment) => (),
-                            Err(_) => break,
-                        }
-                    }
-                    missing.insert(name.to_owned());
-                }
-            }
-            return Err((class, missing));
-        }
-    }
-    Ok(())
 }
 
 pub(super) struct DispatchOutcome {
@@ -500,95 +413,26 @@ impl DispatchOutcome {
     }
 }
 
-fn execute_lean(plan: &LeanPlan, cfg: &ServiceConfig, cancel: &AtomicBool) -> DispatchOutcome {
-    let lock_path = cfg
-        .workspace_lock
-        .clone()
-        .unwrap_or_else(|| plan.directory.join(".workspace.lock"));
-    let verifier = Verifier {
-        lean: &plan.lean,
-        lake: plan.lake.as_deref(),
-        directory: &plan.directory,
-        workspace_lock: &lock_path,
-        baseline: TrustedBaseline {
-            lean_toolchain: &plan.toolchain,
-            lake_manifest_sha256: &plan.manifest_sha256,
-            project_revision: &plan.revision,
-        },
-        memory_mb: plan.memory_mb,
-        threads: plan.threads,
-        limits: Limits {
-            timeout: Duration::from_secs(plan.timeout_secs),
-            output_bytes: 65_536,
-            address_space_bytes: pm_executor::UNLIMITED_ADDRESS_SPACE,
-        },
-        sandbox: cfg.sandbox.clone(),
-    };
-    let required: Vec<&str> = plan.required_modules.iter().map(String::as_str).collect();
-    if let Err((class, withdraw_modules)) = check_required(&verifier, &required, cancel) {
-        return DispatchOutcome {
-            withdraw_modules,
-            ..DispatchOutcome::new(Outcome::InfraFault, Some(class), None)
-        };
+fn detail_from_diagnostic(diag: &str) -> Option<String> {
+    let trimmed = diag.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let signatures: Vec<&str> = plan.signatures.iter().map(String::as_str).collect();
-    let module = Module {
-        source: &plan.source,
-        signatures: &signatures,
-        allowed_imports: &plan.allowed_imports,
-        target_module: plan.target_module.as_deref(),
-    };
-    if let Some(specialized) = &cfg.specialized {
-        let started = Instant::now();
-        let (outcome, failure, detail) =
-            specialized.execute(verifier, &module, &plan.request, cancel);
-        return DispatchOutcome::new(outcome, failure, detail)
-            .with_metrics(started.elapsed(), None);
+    if trimmed.len() <= MAX_DETAIL_LEN {
+        return Some(trimmed.to_owned());
     }
-    if plan.allow_sorry {
-        let result = verifier.verify_template(&module, cancel);
-        let detail = detail_from_diagnostic(&result.diagnostic);
-        let out = if result.elaborated && result.guard_ok && result.compiler_checked {
-            DispatchOutcome::new(Outcome::Passed, None, None)
-        } else if result.execution_class == Some(ExecutionClass::LeanDiag) {
-            DispatchOutcome::new(Outcome::Failed, Some(FailureClass::ProofRejected), detail)
-        } else {
-            let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
-            DispatchOutcome::new(Outcome::InfraFault, Some(class), detail)
-        };
-        out.with_metrics(result.elapsed, result.peak_rss_kb)
-    } else {
-        let result = verifier.verify(&module, cancel);
-        let detail = detail_from_diagnostic(&result.diagnostic);
-        let out = if result.ok && result.guard_ok && result.compiler_checked {
-            DispatchOutcome::new(Outcome::Passed, None, None)
-        } else if result.counts_toward_job_outcome() {
-            if let Err((class, withdraw_modules)) = check_required(&verifier, &required, cancel) {
-                DispatchOutcome {
-                    withdraw_modules,
-                    ..DispatchOutcome::new(Outcome::InfraFault, Some(class), None)
-                }
-            } else {
-                DispatchOutcome::new(Outcome::Failed, Some(FailureClass::ProofRejected), detail)
-            }
-        } else {
-            let class = failure_class_for_non_diag(result.execution_class, &result.diagnostic);
-            let withdraw_modules = if class == FailureClass::Environment && result.guard_ok {
-                check_required(&verifier, &required, cancel)
-                    .err()
-                    .map(|(_, m)| m)
-                    .unwrap_or_default()
-            } else {
-                BTreeSet::new()
-            };
-            DispatchOutcome {
-                withdraw_modules,
-                ..DispatchOutcome::new(Outcome::InfraFault, Some(class), detail)
-            }
-        };
-        out.with_metrics(result.elapsed, result.peak_rss_kb)
+    let mut end = MAX_DETAIL_LEN;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
     }
+    Some(trimmed[..end].to_owned())
 }
+
+mod lean;
+pub(super) use lean::closure_cache_path;
+use lean::execute_lean;
+#[cfg(test)]
+pub(super) use lean::{failure_class_for_closure, failure_class_for_non_diag};
 
 fn read_verified_input_file(path: &Path, expected_sha256: &str) -> Option<String> {
     if !is_safe_abs_path(path) {

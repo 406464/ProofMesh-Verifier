@@ -81,6 +81,7 @@ fn digest_file(path: &Path) -> Result<String> {
 }
 /// Opaque to callers so an arbitrary directory cannot be passed as a dependency.
 pub struct Prepared {
+    pub(crate) compiled: usize,
     runtime: String,
     paths: OsString,
     artifacts: Vec<Artifact>,
@@ -88,6 +89,17 @@ pub struct Prepared {
     root: PathBuf,
 }
 impl Prepared {
+    // Commit to the ordered logical module paths and validated artifact bytes.
+    // Exclude cache paths and timing so cold and warm evidence is identical.
+    pub(crate) fn evidence(&self) -> String {
+        let entries: Vec<_> = self
+            .artifacts
+            .iter()
+            .map(|a| (&a.relative, &a.digest))
+            .collect();
+        hash(json!(["closure-v1", entries]).to_string())
+    }
+
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
@@ -392,6 +404,7 @@ pub fn prepare(
             fs::remove_dir_all(item.path()).map_err(|_| EnvFault)?;
         }
     }
+    let mut compiled = 0;
     let mut artifacts: Vec<Artifact> = Vec::new();
     let mut indices = BTreeMap::<&str, usize>::new();
     for (reference, entry) in entries {
@@ -445,6 +458,7 @@ pub fn prepare(
                 source.as_os_str(),
             ]);
             budget.invoke_writable(v.lean, &argv, Some(&search), &[root])?;
+            compiled += 1;
             if object.canonicalize().as_ref().ok() != Some(&object)
                 || !object
                     .symlink_metadata()
@@ -481,6 +495,7 @@ pub fn prepare(
         .map_err(|_| EnvFault)?;
     budget.limits()?;
     Ok(Prepared {
+        compiled,
         runtime,
         paths,
         artifacts,
