@@ -37,6 +37,8 @@ pub(super) struct CapacityReport {
     reason: String,
     config_id: String,
     mathlib: bool,
+    #[serde(default, deserialize_with = "crate::scheduler::deserialize_vector")]
+    tres: Option<pm_verifier_contract::protocol::WorkerTres>,
 }
 
 pub(super) fn parse_capacity_seq(headers: &HeaderMap) -> Result<Option<(String, u64)>, ApiError> {
@@ -79,6 +81,7 @@ pub(super) fn check_capacity_shape(report: &CapacityReport) -> Result<u8, ApiErr
         (None, None) => 1,
     };
     if report.protocol != 1
+        || report.tres.is_some_and(|v| !v.is_valid())
         || report.available_slots > 64
         || !(1..=64).contains(&max_slots)
         || report.available_slots > max_slots
@@ -133,6 +136,7 @@ pub(super) async fn capacity(
                 "resource_decline": true,
                 "ttl_secs": RESOURCE_CAPACITY_TTL_SECS,
                 "stale": true,
+                "tres_supported": true,
             })));
         }
     }
@@ -167,15 +171,29 @@ pub(super) async fn capacity(
         w.recent_outcomes.clear();
     }
     let changed = config_changed
+        || w.capacity_tres != report.tres
         || w.capacity_mathlib != report.mathlib
         || w.capacity_max_slots != max_slots
         || w.capacity_available_slots != report.available_slots;
     if changed {
         w.capacity_generation = w.capacity_generation.wrapping_add(1);
     }
+    // Equal boot/sequence denotes a keepalive replay of the same sample.
+    // A fresh sample can cover only leases started before this report.
+    // In-flight grants stay debited until a fresh report after /start.
+    let replay = capacity_seq.as_ref().is_some_and(|(boot, seq)| {
+        w.capacity_report_boot_id.as_ref() == Some(boot) && *seq == w.capacity_report_seq
+    });
+    if !replay {
+        w.grants_since_report.clone_from(&w.unstarted_grants);
+    }
+    if report.tres.is_none() {
+        w.trusted_reservation = None;
+    }
     w.capacity_claimed = false;
     w.capacity_config_id = Some(report.config_id);
     w.capacity_mathlib = report.mathlib;
+    w.capacity_tres = report.tres;
     w.capacity_available_slots = report.available_slots;
     w.capacity_max_slots = max_slots;
     w.capacity_reason = Some(report.reason);
@@ -204,7 +222,7 @@ pub(super) async fn capacity(
         notify.notify_waiters();
     }
     Ok(Json(
-        json!({"protocol":1,"resource_decline":true,"dispatch_ack":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
+        json!({"protocol":1,"resource_decline":true,"dispatch_ack":true,"tres_supported":true,"ttl_secs":RESOURCE_CAPACITY_TTL_SECS}),
     ))
 }
 
@@ -222,6 +240,7 @@ mod tests {
             reason: "ready".into(),
             config_id: "config-123".into(),
             mathlib: true,
+            tres: None,
         }
     }
 

@@ -80,6 +80,106 @@ lease, a ready trusted L1 worker can take one more trusted job or one draft.
 A `lean4:l1-glue` worker can take one more trusted job. Job-specific
 requirements such as imports and submitter identity still apply at claim time.
 
+### CPU and memory admission (TRES)
+
+Service adds an optional `tres` object to `POST /v1/capacity`. For example,
+a worker with eight CPUs and 16 GiB of memory might report the following.
+
+```json
+{
+  "protocol": 1,
+  "config_id": "worker-123",
+  "reason": "ready",
+  "mathlib": true,
+  "max_slots": 4,
+  "available_slots": 4,
+  "tres": {
+    "cpu_millis_total": 8000,
+    "cpu_millis_available": 6000,
+    "mem_mib_total": 16384,
+    "mem_mib_available": 8192
+  }
+}
+```
+
+One CPU is 1,000 millicores. Both totals must be positive. Availability
+may be zero and cannot exceed its total. An explicit `null` or incomplete
+object is rejected. Omitting `tres` restores scalar slot admission. Expiry
+clears the vector and stops new admissions until the worker reports again.
+
+Workers begin with a scalar v1 report. When the server replies with
+`"tres_supported": true`, the worker sends a fresh vector report with the
+next sequence and waits for its acknowledgement before the first claim.
+Changing configuration or losing the connection resets
+negotiation. If a server rollback causes HTTP 422 on a vector report, the
+worker retries once without the vector, preserving the report sequence.
+Older servers can continue to serve scalar workers throughout a rollout.
+
+The worker uses its sampled budget and subtracts local reservations.
+A hold for an unanswered claim still limits local concurrency, but its
+resources remain available to that poll. For each dimension the server
+takes the smaller of two balances, flooring each at zero.
+
+- Total capacity minus all live lease demand.
+- Reported availability minus demand from live leases still awaiting
+  `/v1/start` or started since the report.
+
+A report from another slot cannot erase an in-flight grant. Only a new
+sample after start can cover that lease. Declined or expired leases stop
+counting immediately.
+
+Replaying the same boot ID and sequence as a keepalive cannot replenish
+either balance. Slot limits, mandatory challenges, and local execution
+checks still apply.
+
+The server estimates demand from the Lean payload and attempt history.
+The heavy class takes precedence. Each duration is capped at the lease TTL.
+
+| Work | Millicores | MiB | Estimated seconds |
+| --- | ---: | ---: | ---: |
+| L1 or Draft with only Init and no required modules | 1,000 | 1,024 | 60 |
+| Mathlib or any required modules | 1,000 | 6,144 | 180 |
+| L2, L1 glue, or a retry after `resource_limit` | 1,000 | 12,288 | 300 |
+
+Hosts can supply `"resource_hint": {"cpu_millis": 2000, "mem_mib": 8192, "est_duration_secs": 90}`
+on `POST /v1/enqueue-lean`. All three fields must be positive integers.
+The respective maxima are 64,000 millicores, 1,048,576 MiB and 3,600 seconds.
+A hint replaces the defaults, subject to the TTL cap and a heavy minimum
+after a resource-limit failure. Only a hint can require more than one CPU.
+The server keeps hints in memory and rejects conflicting live replays.
+Worker payloads, Lean sidecars and `queue.json` retain their original formats.
+After restart, recovered jobs use the default estimates, even on replay.
+
+### Backfill reservations
+
+With TRES enabled, the scheduler skips jobs the worker cannot run even
+when idle. This includes jobs that fail identity, module, Mathlib or
+retry checks. The highest-ranked remaining job runs immediately if it fits.
+Otherwise, the scheduler orders active leases by expected finish and adds
+back their CPU and memory until both would suffice. The resulting time
+is the reserved start. Expected finish is the earlier of lease expiry and
+acquisition time plus the estimated duration. Renewing a lease does not
+restart the estimate. While the same eligible Trusted job remains blocked,
+the worker keeps the earlier of its reserved start and the new forecast.
+A larger local reservation for a Draft cannot move that deadline later.
+The reservation ends when it expires, the head changes, or the job leaves
+the queue, becomes ineligible, or fits immediately.
+
+A lower-ranked job can use spare capacity only if it fits now and its
+estimated finish is at or before the reserved start. The same deadline
+applies to Draft fallback, even with Trusted slot headroom disabled.
+For example, if an 8 GiB lease on a 16 GiB worker should finish in 90
+seconds, a waiting 12 GiB job allows a 30-second, 1 GiB check to backfill.
+A 180-second check waits. If no release can cover the shortfall, the worker
+waits for a capacity update or a lease to settle. Estimates do not enforce
+execution timeouts. Overdue leases stay charged until settlement or expiry.
+
+`GET /v1/stats` includes the last live `tres` report on each reporting
+worker. Slot counts remain scalar. The `scheduler` counters
+`backfill_dispatches` and `backfill_reservations` count jobs dispatched
+under a reservation and scheduling attempts that left capacity idle for
+the waiting job, respectively. Both reset on server restart.
+
 ### Queue priority and Trusted headroom
 
 In the shared L1 pool, eligible Trusted work gets first choice. Before
