@@ -1,6 +1,9 @@
 use super::{JobHints, JobTresDemand, TresBudget};
 use pm_verifier_contract::queue::{JobRecord, ResourceRetry};
 
+const HEAVY_LEAN_MEM_MIB: u64 = 12_288;
+const HEAVY_DURATION_SECS: u64 = 300;
+
 impl TresBudget {
     pub fn supports_runner(&self, job: &JobRecord) -> bool {
         job.runner_mem_mib
@@ -22,8 +25,8 @@ impl TresBudget {
             (1, total @ 1..=999) => total,
             _ => 1000,
         };
-        let (mem_mib, seconds) = if resource_retry || matches!(cap, "lean4:l2" | "lean4:l1-glue") {
-            (12288, 300)
+        let (mem_mib, seconds) = if matches!(cap, "lean4:l2" | "lean4:l1-glue") {
+            (HEAVY_LEAN_MEM_MIB, HEAVY_DURATION_SECS)
         } else if mathlib_or_modules {
             (6144, 180)
         } else {
@@ -35,10 +38,13 @@ impl TresBudget {
             est_duration_secs: seconds,
         });
         if resource_retry {
-            // A failed estimate must not keep sending the same undersized retry.
             demand.cpu_millis = demand.cpu_millis.max(cpu_millis);
-            demand.mem_mib = demand.mem_mib.max(mem_mib);
-            demand.est_duration_secs = demand.est_duration_secs.max(seconds);
+            demand.est_duration_secs = demand.est_duration_secs.max(HEAVY_DURATION_SECS);
+            // Local Runner plans have no bound VM limit. Keep their initial
+            // memory estimate until RSS or the failed tier raises it.
+            if cap.starts_with("lean4:") {
+                demand.mem_mib = demand.mem_mib.max(HEAVY_LEAN_MEM_MIB);
+            }
         }
         demand.est_duration_secs = demand.est_duration_secs.min(ttl);
         demand
@@ -64,7 +70,7 @@ impl TresBudget {
         retry: ResourceRetry,
     ) -> JobTresDemand {
         let mut demand = self.trusted_estimate(job, hints, ttl, true);
-        demand.raise_memory(job.resource_mem_mib(), peak_rss_kb, retry);
+        self.raise_memory(&mut demand, job.resource_mem_mib(), peak_rss_kb, retry);
         demand
     }
 
@@ -92,27 +98,26 @@ impl TresBudget {
                 .runner_max_mem_bytes
                 .unwrap_or(u64::MAX)
                 .div_ceil(1 << 20);
-            let reservation = (mib + 256).min(ceiling).max(mib);
-            demand.mem_mib = if retry {
-                demand.mem_mib.max(reservation)
-            } else {
-                reservation
-            };
+            demand.mem_mib = (mib + 256).min(ceiling).max(mib);
         }
         for limit in job
             .attempt_history
             .iter()
             .filter_map(|a| a.resource_limit.as_ref())
         {
-            demand.raise_memory(limit.worker_mem_mib, limit.peak_rss_kb, limit.retry);
+            self.raise_memory(
+                &mut demand,
+                limit.worker_mem_mib,
+                limit.peak_rss_kb,
+                limit.retry,
+            );
         }
         demand
     }
-}
 
-impl JobTresDemand {
     fn raise_memory(
-        &mut self,
+        &self,
+        demand: &mut JobTresDemand,
         worker_mem_mib: Option<u64>,
         peak_rss_kb: Option<u64>,
         retry: ResourceRetry,
@@ -123,15 +128,16 @@ impl JobTresDemand {
             .div_ceil(4 * 1024)
             .min(1_048_576);
         if let Some(failed) = worker_mem_mib {
-            // A peer retry must fit its own tier even when RSS headroom
-            // exceeds it. Never reduce a Host hint or the heavy minimum.
+            // Compare tiers in the same usable MiB as fits_total. The shared
+            // worker margin is already excluded from the peer's budget.
+            let usable = failed.saturating_sub(self.safety_mib);
             estimate = if retry == ResourceRetry::Recover {
-                estimate.min(failed)
+                estimate.min(usable)
             } else {
-                estimate.max(failed.saturating_add(1))
+                estimate.max(usable.saturating_add(1))
             };
         }
-        self.mem_mib = self.mem_mib.max(estimate);
+        demand.mem_mib = demand.mem_mib.max(estimate);
     }
 }
 
