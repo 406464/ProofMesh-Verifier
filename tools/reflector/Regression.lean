@@ -1,0 +1,141 @@
+/- Run in the same compilation unit as SemanticProbe.lean. No Mathlib required.
+   All examples elaborate as proofs before checking the quality of the split. -/
+
+namespace ProofMesh.ReflectorFixtures
+open ProofMesh.Reflector
+opaque A : Prop
+opaque B : Prop
+opaque C : Prop
+opaque F : Nat → Prop
+opaque a : Nat
+opaque b : Nat
+abbrev Alias := A
+abbrev Wrapped {P : Prop} := P
+
+theorem case_direct (h0 : A) : A :=
+  h0
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_direct 1 0
+
+theorem case_abbrev (h0 : Alias) : A :=
+  h0
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_abbrev 1 0
+
+theorem case_implicit (h0 : Wrapped (P := A)) : A :=
+  h0
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_implicit 1 0
+
+theorem case_local_let (h0 : (let p := A; p)) : A :=
+  h0
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_local_let 1 0
+
+theorem case_neg (h0 : ¬¬ A) : A :=
+  Classical.byContradiction h0
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_neg 1 0
+
+theorem case_and_true (h0 : A ∧ True) : A :=
+  h0.1
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_and_true 1 0
+
+theorem case_forall_true (h0 : ∀ _ : True, A) : A :=
+  h0 True.intro
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_forall_true 1 0
+
+theorem case_symm (h0 : a = b) : b = a :=
+  h0.symm
+/-- error: REFLECTOR_EQUIVALENT_TO_PARENT -/
+#guard_msgs in
+run_meta check ``case_symm 1 0
+
+theorem case_nonadjacent (h0 : A) (h1 : B) (h2 : Alias) : A ∧ B ∧ A :=
+  ⟨h0, h1, h2⟩
+/-- error: REFLECTOR_DUPLICATE_CHILD -/
+#guard_msgs in
+run_meta check ``case_nonadjacent 3 0
+
+theorem case_nat_easy (h0 : A) (h1 : 0 < 1) : A ∧ 0 < 1 :=
+  ⟨h0, h1⟩
+/-- error: REFLECTOR_TRIVIAL_CHILD -/
+#guard_msgs in
+run_meta check ``case_nat_easy 2 0
+
+theorem case_unused (h0 : A) (h1 : B) (_h2 : C) : A ∧ B :=
+  ⟨h0, h1⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused 3 0
+
+theorem case_unused_nested (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  let t := h2; let _ := t; ⟨h0, h1⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_nested 3 0
+
+theorem case_unused_beta (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  (fun (_ : C) => ⟨h0, h1⟩) h2
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_beta 3 0
+
+theorem case_unused_new (h0 : A) (h1 : B) (_h2 : C) : A ∧ B :=
+  ⟨h0, h1⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_new 3 2
+
+theorem case_shared_new (h0 : A) (h1 : Alias) : A ∧ A :=
+  ⟨h0, h1⟩
+/-- error: REFLECTOR_DUPLICATE_CHILD -/
+#guard_msgs in
+run_meta check ``case_shared_new 2 1
+
+theorem case_ordinary (h0 : A) (h1 : B) : A ∧ B :=
+  ⟨h0, h1⟩
+run_meta check ``case_ordinary 2 0
+
+theorem case_essential_let (h0 : A) (h1 : B) : A ∧ B :=
+  let p := h1; ⟨h0, p⟩
+run_meta check ``case_essential_let 2 0
+
+theorem case_existing_easy (_h0 : 0 < 1) (h1 : A) (h2 : B) : A ∧ B :=
+  ⟨h1, h2⟩
+run_meta check ``case_existing_easy 3 1
+
+theorem case_genuine_implication (h0 : A) (h1 : A → B) : B :=
+  h1 h0
+run_meta check ``case_genuine_implication 2 0
+
+theorem case_forall_parent (h0 : ∀ n : Nat, F n) (h1 : B) : ∀ n : Nat, F n ∧ B :=
+  fun n => ⟨h0 n, h1⟩
+run_meta check ``case_forall_parent 2 0
+
+-- Existing prerequisites need not be used.
+theorem prior (_r : C) (p : A) (q : B) : A ∧ B := ⟨p, q⟩
+run_meta check ``prior 3 1
+
+/-- error: REFLECTOR_PROBE_INCONCLUSIVE -/
+#guard_msgs in
+run_meta check ``case_ordinary 3 0
+
+-- A caller with only one internal heartbeat left must not get another 50k.
+/-- error: REFLECTOR_PROBE_INCONCLUSIVE -/
+#guard_msgs in
+run_meta do
+  let now ← IO.getNumHeartbeats
+  withTheReader Lean.Core.Context (fun c => {c with initHeartbeats := now, maxHeartbeats := 1}) do
+    check ``case_ordinary 2 0
+
+end ProofMesh.ReflectorFixtures

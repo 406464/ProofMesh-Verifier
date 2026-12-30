@@ -26,6 +26,7 @@ pub mod preflight;
 pub mod prewarm;
 mod probe;
 mod probe_classify;
+mod reflector;
 pub mod resources;
 mod scope;
 pub mod settings;

@@ -403,6 +403,7 @@ pub(crate) fn execute_targets(
     };
     let (mut source, insert_after_line, injected_lines) =
         insert_frozen_bindings(probe.source, frozen_checks);
+    let semantic = !frozen_checks.is_empty() && crate::reflector::expand(&mut source, targets);
     if !frozen_checks.is_empty() {
         source.push_str(
             "section\nset_option linter.unusedVariables false\nset_option linter.deprecated false\n",
@@ -620,11 +621,8 @@ pub(crate) fn execute_targets(
             }) {
                 return fail(ExecutionClass::LeanDiag, diagnostic);
             }
-            Ok(audit_axiom_reports(
-                &diagnostic,
-                targets,
-                expected_version.is_some(),
-            ))
+            let verdict = audit_axiom_reports(&diagnostic, targets, expected_version.is_some());
+            Ok(crate::reflector::settle(verdict, semantic, &diagnostic))
         }
     }
 }
