@@ -1,5 +1,5 @@
 //! Local plan loading, validation, Lean 4 verification, and hardened Lab Runner v1 execution.
-use super::ServiceConfig;
+use super::{RenewControl, ServiceConfig};
 use pm_executor::{
     verification::{Module, Verifier},
     Limits, TrustedBaseline,
@@ -23,10 +23,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{atomic::AtomicBool, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -254,6 +251,7 @@ impl LocalRunnerConfig {
             args: self.args.clone(),
             input_file: None,
             job_json: Some(payload.job_json),
+            snapshot: None,
             timeout_secs: self.timeout_secs,
             max_output_bytes: self.max_output_bytes,
         }
@@ -271,6 +269,9 @@ pub(super) struct RunnerPlan {
     pub(super) input_file: Option<PathBuf>,
     #[serde(default)]
     pub(super) job_json: Option<String>,
+    // Only admission can supply the bytes and limits used at dispatch.
+    #[serde(skip)]
+    pub(super) snapshot: Option<Box<(String, ParsedRunnerJob)>>,
     #[serde(default = "default_runner_timeout")]
     pub(super) timeout_secs: u64,
     #[serde(default = "default_runner_output_bytes")]
@@ -429,10 +430,10 @@ fn detail_from_diagnostic(diag: &str) -> Option<String> {
 }
 
 mod lean;
-pub(super) use lean::closure_cache_path;
 use lean::execute_lean;
 #[cfg(test)]
-pub(super) use lean::{failure_class_for_closure, failure_class_for_non_diag};
+pub(super) use lean::failure_class_for_closure;
+pub(super) use lean::{closure_cache_path, failure_class_for_non_diag};
 
 fn read_verified_input_file(path: &Path, expected_sha256: &str) -> Option<String> {
     if !is_safe_abs_path(path) {
@@ -460,34 +461,42 @@ fn read_verified_input_file(path: &Path, expected_sha256: &str) -> Option<String
     String::from_utf8(bytes).ok()
 }
 
-pub(super) fn load_runner_job(
-    plan: &RunnerPlan,
-    request: &Request,
-) -> Option<(String, ParsedRunnerJob)> {
-    let job_json = match (&plan.job_json, &plan.input_file) {
-        (Some(raw), None) => {
-            if raw.is_empty()
-                || raw.len() > MAX_RUNNER_JOB_BYTES
-                || raw.as_bytes().contains(&0)
-                || hex::encode(Sha256::digest(raw.as_bytes())) != request.content_sha256
-            {
-                return None;
+impl RunnerPlan {
+    /// Consume the input source even on failure. A later file change must
+    /// never turn a minimum reservation into an executable job.
+    pub(super) fn snapshot_job(&mut self) {
+        self.snapshot = self.take_job().map(Box::new);
+    }
+
+    fn take_job(&mut self) -> Option<(String, ParsedRunnerJob)> {
+        let request = &self.request;
+        let job_json = match (self.job_json.take(), self.input_file.take()) {
+            (Some(raw), None) => {
+                if raw.is_empty()
+                    || raw.len() > MAX_RUNNER_JOB_BYTES
+                    || raw.as_bytes().contains(&0)
+                    || hex::encode(Sha256::digest(raw.as_bytes())) != request.content_sha256
+                {
+                    return None;
+                }
+                raw
             }
-            raw.clone()
-        }
-        (None, Some(path)) => read_verified_input_file(path, &request.content_sha256)?,
-        _ => return None,
-    };
-    let parsed = validate_runner_job_json(&job_json, Some(request)).ok()?;
-    Some((job_json, parsed))
+            (None, Some(path)) => read_verified_input_file(&path, &request.content_sha256)?,
+            _ => return None,
+        };
+        let parsed = validate_runner_job_json(&job_json, Some(request)).ok()?;
+        Some((job_json, parsed))
+    }
 }
 
-pub(super) fn validate_runner_plan(
-    plan: &RunnerPlan,
+pub(super) fn validate_runner_plan<'a>(
+    plan: &'a RunnerPlan,
     request: &Request,
     cfg: &ServiceConfig,
-) -> Option<(PathBuf, String, ParsedRunnerJob)> {
-    if request.capability.starts_with("lean4:")
+) -> Option<(PathBuf, &'a str, &'a ParsedRunnerJob)> {
+    let (job_json, parsed_job) = plan.snapshot.as_deref()?;
+    if &plan.request != request
+        || request.capability.starts_with("lean4:")
         || !cfg
             .capability
             .as_deref()
@@ -521,7 +530,6 @@ pub(super) fn validate_runner_plan(
     {
         return None;
     }
-    let (job_json, parsed_job) = load_runner_job(plan, request)?;
     Some((canonical_program, job_json, parsed_job))
 }
 
@@ -714,7 +722,7 @@ pub(super) fn execute_runner(
     job_json: &str,
     parsed_job: &ParsedRunnerJob,
     max_mem_bytes: u64,
-    cancel: &AtomicBool,
+    control: &RenewControl,
 ) -> (Outcome, Option<FailureClass>, Option<String>) {
     let Ok(workdir) = TempWorkDir::create() else {
         return (
@@ -798,6 +806,9 @@ pub(super) fn execute_runner(
             }
         });
     }
+    if control.cancelled() {
+        return (Outcome::InfraFault, Some(FailureClass::Environment), None);
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -836,7 +847,9 @@ pub(super) fn execute_runner(
 
     let deadline = Instant::now() + Duration::from_secs(effective_timeout);
     let status = loop {
-        if cancel.load(Ordering::Acquire) {
+        // Enforce the shared deadline locally even when renewal I/O or
+        // logging prevents the background thread from signalling cancellation.
+        if control.cancelled() {
             let _ = job.finish();
             return (Outcome::InfraFault, Some(FailureClass::Environment), None);
         }
@@ -936,28 +949,39 @@ pub(super) fn dispatch_plan(
     plan: Plan,
     request: &Request,
     cfg: &ServiceConfig,
-    cancel: &AtomicBool,
-) -> DispatchOutcome {
-    if plan.request() != request {
-        return DispatchOutcome::env_fault(None);
+    control: &RenewControl,
+) -> std::io::Result<DispatchOutcome> {
+    if plan.request() != request || control.cancelled() {
+        return Ok(DispatchOutcome::env_fault(None));
     }
-    match plan {
-        Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => execute_lean(&p, cfg, cancel),
+    Ok(match plan {
+        Plan::Lean(p) if validate_lean_plan(&p, request, cfg) => {
+            control.with_lease_watchdog(|cancel| execute_lean(&p, cfg, cancel))?
+        }
         Plan::Runner(p) => match validate_runner_plan(&p, request, cfg) {
             Some((program, job_json, parsed_job)) => {
                 let started = Instant::now();
                 let (o, f, detail) = execute_runner(
                     &p,
                     &program,
-                    &job_json,
-                    &parsed_job,
+                    job_json,
+                    parsed_job,
                     cfg.runner_max_mem_bytes,
-                    cancel,
+                    control,
                 );
-                DispatchOutcome::new(o, f, detail).with_metrics(started.elapsed(), None)
+                // Offline dry runs are valid Runner results, but cannot settle
+                // a service lease or produce a trusted receipt.
+                let result = if o == Outcome::NotRun {
+                    DispatchOutcome::env_fault(Some(
+                        "runner returned not_run without verifying the job".into(),
+                    ))
+                } else {
+                    DispatchOutcome::new(o, f, detail)
+                };
+                result.with_metrics(started.elapsed(), None)
             }
             None => DispatchOutcome::env_fault(Some("invalid runner plan or job_json".into())),
         },
         _ => DispatchOutcome::env_fault(None),
-    }
+    })
 }

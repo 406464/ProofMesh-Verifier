@@ -38,6 +38,9 @@ pub struct Verdict {
     pub guard_ok: bool,
     pub compiler_checked: bool,
     pub execution_class: Option<ExecutionClass>,
+    /// The shared execution axis groups timeouts with resource limits. Keep
+    /// the cause separate so a worker can apply the timeout retry policy.
+    pub timed_out: bool,
     pub diagnostic: String,
     pub lean_error_digest: String,
     pub elapsed: Duration,
@@ -321,6 +324,7 @@ impl Verifier<'_> {
                 guard_ok,
                 compiler_checked,
                 execution_class: class,
+                timed_out: false,
                 diagnostic: message.chars().take(4096).collect(),
                 lean_error_digest: message
                     .split_whitespace()
@@ -332,6 +336,10 @@ impl Verifier<'_> {
                 elapsed: start.elapsed(),
                 peak_rss_kb: crate::take_thread_peak_rss_kb(),
             };
+        let timeout = |message: &str| Verdict {
+            timed_out: true,
+            ..finish(true, false, Some(ResourceLimit), message)
+        };
         if stop.load(Ordering::Acquire) {
             return finish(true, false, Some(Transport), "verification cancelled");
         }
@@ -458,15 +466,12 @@ impl Verifier<'_> {
             Ok(Err(crate::Termination::Cancelled)) => {
                 return finish(true, false, Some(Transport), "verification cancelled")
             }
-            Ok(Err(_)) => {
-                return finish(
-                    true,
-                    false,
-                    Some(ResourceLimit),
-                    "workspace lock deadline exceeded",
-                )
+            Ok(Err(crate::Termination::TimedOut)) => {
+                return timeout("workspace lock deadline exceeded")
             }
-            Err(_) => return finish(true, false, Some(EnvFault), "workspace lock unavailable"),
+            Ok(Err(_)) | Err(_) => {
+                return finish(true, false, Some(EnvFault), "workspace lock unavailable")
+            }
         };
         let version = match self.baseline.checked_deployed_version(self.directory) {
             Ok(v) => v,
@@ -497,7 +502,10 @@ impl Verifier<'_> {
             limits.timeout = limits.timeout.saturating_sub(start.elapsed());
             match toolkit.check(module, target, limits, &self.sandbox, stop) {
                 Ok(bytes) => limits.output_bytes = limits.output_bytes.saturating_sub(bytes),
-                Err(class) => {
+                Err(crate::preflight::ToolkitError::TimedOut) => {
+                    return timeout("Toolkit preflight deadline exceeded")
+                }
+                Err(crate::preflight::ToolkitError::Failed(class)) => {
                     return finish(
                         true,
                         false,
@@ -518,12 +526,7 @@ impl Verifier<'_> {
         }
         limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
         if limits.timeout.is_zero() {
-            return finish(
-                true,
-                false,
-                Some(ResourceLimit),
-                "verification deadline exceeded",
-            );
+            return timeout("verification deadline exceeded");
         }
         #[cfg(target_os = "linux")]
         let use_lean_path_cache = !matches!(mode, Check::Overlay(_) | Check::Preflight(_));
@@ -540,6 +543,9 @@ impl Verifier<'_> {
                     crate::lean_path::Resolution::Cancelled => {
                         return finish(true, false, Some(Transport), "verification cancelled")
                     }
+                    crate::lean_path::Resolution::TimedOut => {
+                        return timeout("verification deadline exceeded")
+                    }
                     crate::lean_path::Resolution::ResourceLimit(msg) => {
                         return finish(true, false, Some(ResourceLimit), msg)
                     }
@@ -552,12 +558,7 @@ impl Verifier<'_> {
         };
         limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
         if limits.timeout.is_zero() {
-            return finish(
-                true,
-                false,
-                Some(ResourceLimit),
-                "verification deadline exceeded",
-            );
+            return timeout("verification deadline exceeded");
         }
         let effective_lean_path = lean_path.or(cached_lean_path.as_deref());
         let effective_lake = if effective_lean_path.is_some() {
@@ -599,9 +600,13 @@ impl Verifier<'_> {
             _ => None,
         };
         let result = match prewarm_outcome {
-            Some((outcome, peak_rss_kb)) => {
+            Some(Ok((outcome, peak_rss_kb))) => {
                 crate::record_thread_peak_rss_kb(peak_rss_kb);
                 outcome
+            }
+            Some(Err((_timed_out, peak_rss_kb))) => {
+                crate::record_thread_peak_rss_kb(peak_rss_kb);
+                return timeout("probe exceeded its time budget");
             }
             None => {
                 if stop.load(Ordering::Acquire) {
@@ -609,14 +614,9 @@ impl Verifier<'_> {
                 }
                 limits.timeout = self.limits.timeout.saturating_sub(start.elapsed());
                 if limits.timeout.is_zero() {
-                    return finish(
-                        true,
-                        false,
-                        Some(ResourceLimit),
-                        "verification deadline exceeded",
-                    );
+                    return timeout("verification deadline exceeded");
                 }
-                probe::execute_targets(
+                match probe::execute_targets(
                     &request,
                     limits,
                     stop,
@@ -627,7 +627,10 @@ impl Verifier<'_> {
                     effective_lean_path,
                     &self.sandbox,
                     &ro_binds,
-                )
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(probe::TimedOut) => return timeout("probe exceeded its time budget"),
+                }
             }
         };
         if stop.load(Ordering::Acquire) {
@@ -688,8 +691,10 @@ impl Verifier<'_> {
         let _writer = match crate::workspace_lock(self.workspace_lock, true, self.limits, stop) {
             Ok(Ok(lock)) => lock,
             Ok(Err(Termination::Cancelled)) => return fail(Transport, "build cancelled"),
-            Ok(Err(_)) => return fail(ResourceLimit, "workspace lock deadline exceeded"),
-            Err(_) => return fail(EnvFault, "workspace lock unavailable"),
+            Ok(Err(Termination::TimedOut)) => {
+                return fail(ResourceLimit, "workspace lock deadline exceeded")
+            }
+            Ok(Err(_)) | Err(_) => return fail(EnvFault, "workspace lock unavailable"),
         };
         let version = match self.baseline.checked_deployed_version(self.directory) {
             Ok(v) => v,
@@ -732,8 +737,11 @@ impl Verifier<'_> {
         let mut remaining = self.limits;
         for args in [vec!["--version"], vec!["build", &target]] {
             remaining.timeout = self.limits.timeout.saturating_sub(start.elapsed());
-            if remaining.timeout.is_zero() || remaining.output_bytes == 0 {
-                return fail(ResourceLimit, "module build budget exceeded");
+            if remaining.timeout.is_zero() {
+                return fail(ResourceLimit, "module build deadline exceeded");
+            }
+            if remaining.output_bytes == 0 {
+                return fail(ResourceLimit, "module build output limit exceeded");
             }
             let argv: Vec<_> = args.iter().map(OsStr::new).collect();
             let writable: &[&Path] = if args[0] == "build" {
@@ -760,11 +768,19 @@ impl Verifier<'_> {
             remaining.output_bytes -= out.diagnostic.len();
             match out.termination {
                 Termination::Cancelled => return fail(Transport, "build cancelled"),
-                Termination::TimedOut | Termination::OutputLimit => {
-                    return fail(ResourceLimit, "module build budget exceeded")
+                Termination::TimedOut => {
+                    return fail(ResourceLimit, "module build deadline exceeded")
+                }
+                Termination::OutputLimit => {
+                    return fail(ResourceLimit, "module build output limit exceeded")
                 }
                 Termination::Exited(status) if !status.success() => {
-                    return fail(EnvFault, "module build failed")
+                    if let Some(reason) =
+                        probe::resource_failure(&status, &String::from_utf8_lossy(&out.diagnostic))
+                    {
+                        return fail(ResourceLimit, reason);
+                    }
+                    return fail(EnvFault, "module build failed");
                 }
                 Termination::Exited(_) => {}
             }

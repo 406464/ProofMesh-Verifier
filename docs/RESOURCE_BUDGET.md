@@ -115,6 +115,13 @@ negotiation. If a server rollback causes HTTP 422 on a vector report, the
 worker retries once without the vector, preserving the report sequence.
 Older servers can continue to serve scalar workers throughout a rollout.
 
+The readiness `config_id` includes the operator concurrency limit, CPU quota
+and total memory ceiling. A change to the configured Lean or Lake executable
+path, workspace path or project revision requires a fresh Mathlib probe for
+a Trusted PAT, even after a fast restart. Changes in available memory can
+change the sampled slot count and invalidate outstanding polls without
+invalidating a Mathlib probe.
+
 The worker uses its sampled budget and subtracts local reservations.
 A hold for an unanswered claim still limits local concurrency, but its
 resources remain available to that poll. For each dimension the server
@@ -132,6 +139,23 @@ Replaying the same boot ID and sequence as a keepalive cannot replenish
 either balance. Slot limits, mandatory challenges, and local execution
 checks still apply.
 
+For Runner jobs the server persists the validated CPU and memory limits and
+restores missing limits from live sidecars at startup. Workers advertise
+`PM_VERIFY_RUNNER_MAX_MEM_BYTES` in the optional `x-pm-runner-max-mem-bytes`
+capacity header. The scheduler skips jobs above that ceiling and adds up to
+256 MiB of VM headroom per job, capped at the ceiling. Without the header it
+assumes the full 256 MiB.
+
+Runner workers report the smaller of the static ledger balance and the
+sampled free memory after subtracting outstanding commitments that have
+yet to appear in the sample. Both balances exclude reclaimable polling holds.
+The server reserves a single 1 GiB safety margin per Runner worker across
+all leases, including during backfill.
+
+Existing queue files load without `runner_mem_mib`. Older servers reject
+unknown queue fields, so once this field is persisted they cannot open the
+updated Runner queue directly.
+
 The server estimates demand from the Lean payload and attempt history.
 The heavy class takes precedence. Each duration is capped at the lease TTL.
 
@@ -141,14 +165,57 @@ The heavy class takes precedence. Each duration is capped at the lease TTL.
 | Mathlib or any required modules | 1,000 | 6,144 | 180 |
 | L2, L1 glue, or a retry after `resource_limit` | 1,000 | 12,288 | 300 |
 
+On a single-slot worker with 1–999 millicores, the default CPU demand for
+one throttled Lean thread is the full quota, including probes and canaries.
+After `resource_limit`, the CPU minimum is the larger of that quota and
+the explicit CPU hint, if present.
+
 Hosts can supply `"resource_hint": {"cpu_millis": 2000, "mem_mib": 8192, "est_duration_secs": 90}`
 on `POST /v1/enqueue-lean`. All three fields must be positive integers.
 The respective maxima are 64,000 millicores, 1,048,576 MiB and 3,600 seconds.
 A hint replaces the defaults, subject to the TTL cap and a heavy minimum
 after a resource-limit failure. Only a hint can require more than one CPU.
 The server keeps hints in memory and rejects conflicting live replays.
-Worker payloads, Lean sidecars and `queue.json` retain their original formats.
-After restart, recovered jobs use the default estimates, even on replay.
+Lean resource hints stay out of worker payloads, sidecars and `queue.json`.
+After restart, recovered Lean jobs use the default estimates, even on replay.
+
+### Trusted resource-limit retries
+
+On the first `infra_fault / resource_limit`, the server checks online
+Trusted workers against the job's eligibility rules and total demand.
+
+1. Prefer a strictly larger TRES tier. The original worker also needs a
+   changed `config_id`. Equal, smaller and scalar workers cannot claim it.
+2. Without a larger eligible tier, allow one recovery on a different
+   worker at the same tier or on a scalar worker. If the failed ceiling is
+   unknown, any other eligible worker can recover the job.
+3. Without either option, sign the failure immediately. No retry waits
+   for a new worker to join.
+
+TRES retries retain the heavy minimum and Host hint. Escalation also
+requires the failed total plus 1 MiB. Both paths account for 125% of
+peak RSS, rounded up to MiB and capped at 1,048,576 MiB. For peer recovery
+the RSS estimate is capped at the failed tier when known. Claims check
+free resources and charge active leases at the same estimate.
+
+A second consecutive resource limit ends peer recovery with the exact
+signed failure. After escalation, another retry requires a proven increase
+and a further eligible tier online, for example 16 → 32 → 64 GiB. Other
+failures and expired leases interrupt the streak. The original deadline,
+attempt cap and independent Offline and Draft policies still apply.
+
+The completion log includes grant-time `worker_mem_mib`, `config_id` and
+receipt `peak_rss_kb`. Retry placement and ceilings stay in memory for
+rollback compatibility. After reload, `queue.json` still supplies failure
+classes and worker IDs. With two consecutive limits and no known last
+ceiling, all claims fail closed until the original dispatch deadline.
+No third attempt is spent and no receipt is reconstructed.
+
+Under `scheduler` in `GET /v1/stats`, `resource_limit_early_stops` counts committed
+stops before the attempt cap, excluding replays. `resource_limit_tier_skips`
+counts worker/job exclusions per primary scheduling scan, excluding the
+Draft recheck. Repeated polls can count the same job again. Both counters
+reset on restart.
 
 ### Backfill reservations
 
@@ -200,6 +267,11 @@ a second draft. The `scheduler` object in `/v1/stats` reports
 claim attempts blocked by reservation), `affinity_hits` (Trusted leases with
 a warm match), and `fairshare_tracked_submitters`. Counters, dispatch usage
 and worker cache history reset on server restart.
+
+For `queue_wait_ms` and `queued.max_wait_ms`, each confirmed requeue
+starts a new wait interval. Worker execution time stays in `worker_attempt_ms`.
+If no enqueue timestamp was observed for a claim, the tracker omits that
+sample. The scheduler still uses the original age when ordering work.
 
 Within each queue, wait time earns 10 points per second. FairShare adds
 `2000 / (1 + live leases + recent dispatches)` across both queues, with a
