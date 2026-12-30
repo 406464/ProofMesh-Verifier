@@ -30,12 +30,16 @@ pub(in crate::http) async fn enqueue_lean(
             return Err(ApiError::new(Code::UNPROCESSABLE_ENTITY, "scope_mismatch"));
         }
         let request_id = payload.request.request_id.clone();
-        let status = cfg.draft_queue.lock().unwrap().enqueue(payload, now())?;
-        cfg.registry
-            .lock()
-            .unwrap()
-            .telemetry
+        let mut drafts = cfg.draft_queue.lock().unwrap();
+        let status = drafts.enqueue(payload, now())?;
+        let mut reg = cfg.registry.lock().unwrap();
+        if status == "enqueued" {
+            reg.telemetry.drafts.enqueue(&request_id);
+        }
+        reg.telemetry
             .record_enqueue(&request_id, crate::telemetry::now_ms());
+        drop(reg);
+        drop(drafts);
         cfg.notify_draft.notify_waiters();
         return Ok(Json(json!({
             "status": status,
@@ -112,9 +116,12 @@ pub(in crate::http) async fn enqueue_lean(
                 };
                 Ok(((val, cleanup, wrote_new_payload), true))
             },
-            |(_, cleanup, wrote_new_payload)| {
+            |(result, cleanup, wrote_new_payload)| {
                 cleanup.commit(c, Some(&request_id_for_map));
                 let mut reg = c.registry.lock().unwrap();
+                if result["status"] == "enqueued" {
+                    reg.telemetry.trusted.enqueue(&request_id_for_map);
+                }
                 // Replays never change demand, including after restart or settlement.
                 if *wrote_new_payload {
                     reg.record_submitter(&request_id_for_map, submitter.as_deref());
