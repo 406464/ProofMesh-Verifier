@@ -48,6 +48,165 @@ fn capacity_reports_ledger_free_resources_without_charging_the_waiting_poll() {
 }
 
 #[test]
+fn runner_capacity_advertises_the_operator_memory_ceiling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_cfg(
+        dir.path().into(),
+        Some("lab725:holdout-check"),
+        Some("runner-v1"),
+        None,
+    );
+    cfg.runner_max_mem_bytes = 32 << 30;
+    cfg.local_runner = Some(LocalRunnerConfig {
+        program: dir.path().join("runner"),
+        args: vec![],
+        timeout_secs: 30,
+        max_output_bytes: 16384,
+    });
+    let client = loopback_test_client(Duration::from_secs(5));
+    let request = super::scoped_request(client.post(super::capacity_url(&cfg).unwrap()), &cfg)
+        .build()
+        .unwrap();
+    assert_eq!(
+        request.headers()["x-pm-runner-max-mem-bytes"],
+        cfg.runner_max_mem_bytes.to_string()
+    );
+}
+
+#[test]
+fn runner_report_uses_sampled_free_memory_and_only_outstanding_non_poll_bytes() {
+    use pm_executor::capacity::ResourceNeed;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = test_cfg(
+        root.into(),
+        Some("lab725:holdout-check"),
+        Some("runner-v1"),
+        None,
+    );
+    cfg.max_concurrency = 2;
+    cfg.runner_max_mem_bytes = 32 << 30;
+    set_available(root, 29);
+    let sample = super::current_capacity(&cfg).unwrap();
+    let mut running = cfg
+        .ledger
+        .try_reserve(
+            ResourceNeed {
+                cpu_millis: 1000,
+                memory_bytes: 4352 << 20,
+            },
+            sample.available_bytes,
+        )
+        .unwrap();
+    let mut poll = cfg
+        .ledger
+        .try_reserve(
+            ResourceNeed {
+                cpu_millis: 1000,
+                memory_bytes: 256 << 20,
+            },
+            sample.available_bytes,
+        )
+        .unwrap();
+    poll.set_waiting_for_claim(true);
+    let reported =
+        || super::capacity_payload(&cfg, 2, "ready")["tres"]["mem_mib_available"].clone();
+    // The server still needs to withhold its one shared GiB.
+    assert_eq!(reported(), 29696 - 4352);
+    running.fulfill_bytes(1024 << 20).unwrap();
+    assert_eq!(reported(), 29696 - 3328);
+    running.fulfill_bytes(4352 << 20).unwrap();
+    assert_eq!(reported(), 32768 - 4352);
+    running.fulfill_bytes(0).unwrap();
+    set_available(root, 4);
+    super::current_capacity(&cfg).unwrap();
+    assert_eq!(reported(), 0);
+}
+
+#[test]
+fn fast_restart_fingerprints_the_lean_executables_workspace_and_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let id = |bin: &str, lake: Option<&str>, workspace: &std::path::Path, revision: &str| {
+        let mut cfg = test_cfg(root.into(), Some("lean4:l1"), Some("lean436"), None);
+        cfg.local_lean = parse_local_lean_config(|name| {
+            Ok(match name {
+                "PM_VERIFY_LEAN_BIN" => Some(bin.into()),
+                "PM_VERIFY_LAKE_BIN" => lake.map(String::from),
+                "PM_VERIFY_LEAN_DIR" => Some(workspace.display().to_string()),
+                "PM_VERIFY_LEAN_TOOLCHAIN" => Some("leanprover/lean4:v4.36.0".into()),
+                "PM_VERIFY_LAKE_MANIFEST_SHA256" => Some("a".repeat(64)),
+                "PM_VERIFY_PROJECT_REVISION" => Some(revision.into()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        cfg.config_id = service_config_id(
+            &cfg.worker_id,
+            cfg.capability.as_deref(),
+            cfg.environment.as_deref(),
+            &cfg.local_lean,
+            &cfg.local_runner,
+            cfg.runner_max_mem_bytes,
+        );
+        super::current_capacity(&cfg).unwrap();
+        super::capacity_payload(&cfg, 1, "ready")["config_id"].clone()
+    };
+    let rev = "b".repeat(40);
+    let bin = "/opt/lean/bin/lean";
+    let original = id(bin, None, root, &rev);
+    assert_eq!(original, id(bin, None, root, &rev));
+    assert_ne!(original, id("/missing/lean", None, root, &rev));
+    assert_ne!(original, id(bin, None, &root.join("groups"), &rev));
+    assert_ne!(original, id(bin, None, root, &"c".repeat(40)));
+    let with_lake = id(bin, Some("/opt/lean/bin/lake"), root, &rev);
+    assert_ne!(original, with_lake);
+    assert_ne!(with_lake, id(bin, Some("/other/lake"), root, &rev));
+}
+
+#[test]
+fn mathlib_probe_memory_dip_changes_slots_without_rotating_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut cfg = test_cfg(root.into(), Some("lean4:l1"), Some("lean436"), None);
+    cfg.mathlib = true;
+    cfg.max_concurrency = 3;
+    fs::write(root.join("proc/self/status"), "Cpus_allowed_list: 0-2\n").unwrap();
+    let report = |gib: u64| {
+        fs::write(
+            root.join("proc/meminfo"),
+            format!("MemTotal: 67108864 kB\nMemAvailable: {} kB\n", gib << 20),
+        )
+        .unwrap();
+        super::current_capacity(&cfg).unwrap();
+        super::capacity_payload(&cfg, 3, "ready")
+    };
+    let initial = report(34);
+    let probe = cfg
+        .ledger
+        .try_reserve(
+            pm_executor::resources::lean_need(1, 8192, 3000),
+            Some(34 << 30),
+        )
+        .unwrap();
+    let busy = report(31);
+    drop(probe);
+    let recovered = report(34);
+    for (body, slots) in [(&initial, 3), (&busy, 2), (&recovered, 3)] {
+        assert_eq!(body["available_slots"], slots);
+        assert_eq!(body["max_slots"], slots);
+        assert_eq!(body["mathlib"], true);
+        assert_eq!(body["config_id"], initial["config_id"]);
+    }
+    assert_eq!(busy["tres"]["cpu_millis_available"], 2000);
+    cfg.max_concurrency = 2;
+    assert_ne!(
+        super::capacity_payload(&cfg, 2, "ready")["config_id"],
+        initial["config_id"]
+    );
+}
+
+#[test]
 fn sampled_slots_recover_after_memory_dip_unless_serial_is_configured() {
     for (limit, expected) in [(2, [2, 1, 2]), (1, [1, 1, 1])] {
         let dir = tempfile::tempdir().unwrap();
