@@ -141,6 +141,16 @@ async fn resource_limit_retry_requires_heavy_capacity_even_after_an_init_hint() 
     submit(&router, hinted("retry", "lean4:l1", 1024, 60)).await;
     let job = claim(&router).await;
     start(&router, WORKER_TOKEN, &job).await;
+    // An upgraded configuration must be online at settlement.
+    let mut upgraded = capacity(4000, 16384);
+    upgraded["config_id"] = json!("config-2");
+    post_ok(
+        &router,
+        WORKER_TOKEN,
+        "/v1/capacity",
+        Some(upgraded.clone()),
+    )
+    .await;
     post_ok(
         &router,
         WORKER_TOKEN,
@@ -148,12 +158,25 @@ async fn resource_limit_retry_requires_heavy_capacity_even_after_an_init_hint() 
         Some(make_receipt(&job, "infra_fault", Some("resource_limit"))),
     )
     .await;
+    advertise(&router, 4000, 8192).await;
     assert!(claim(&router).await.is_null());
     assert_eq!(
         snapshot(&router).await["scheduler"]["backfill_reservations"],
         0
     );
     advertise(&router, 4000, 16384).await;
+    assert!(claim(&router).await.is_null());
+    upgraded["tres"]["mem_mib_available"] = json!(12287);
+    post_ok(
+        &router,
+        WORKER_TOKEN,
+        "/v1/capacity",
+        Some(upgraded.clone()),
+    )
+    .await;
+    assert!(claim(&router).await.is_null());
+    upgraded["tres"]["mem_mib_available"] = json!(12288);
+    post_ok(&router, WORKER_TOKEN, "/v1/capacity", Some(upgraded)).await;
     assert_eq!(claim(&router).await["lease"]["attempt"], 2);
 }
 
@@ -560,3 +583,5 @@ async fn exhausted_jobs_forget_hints_on_maintenance_and_claim_reap() {
             .contains_key("timeout"));
     }
 }
+
+mod resource_limit;

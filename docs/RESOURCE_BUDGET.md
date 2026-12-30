@@ -150,6 +150,44 @@ The server keeps hints in memory and rejects conflicting live replays.
 Worker payloads, Lean sidecars and `queue.json` retain their original formats.
 After restart, recovered jobs use the default estimates, even on replay.
 
+### Trusted resource-limit retries
+
+On the first `infra_fault / resource_limit`, the server checks online
+Trusted workers against the job's eligibility rules and total demand.
+
+1. Prefer a strictly larger TRES tier. The original worker also needs a
+   changed `config_id`. Equal, smaller and scalar workers cannot claim it.
+2. Without a larger eligible tier, allow one recovery on a different
+   worker at the same tier or on a scalar worker. If the failed ceiling is
+   unknown, any other eligible worker can recover the job.
+3. Without either option, sign the failure immediately. No retry waits
+   for a new worker to join.
+
+TRES retries retain the heavy minimum and Host hint. Escalation also
+requires the failed total plus 1 MiB. Both paths account for 125% of
+peak RSS, rounded up to MiB and capped at 1,048,576 MiB. For peer recovery
+the RSS estimate is capped at the failed tier when known. Claims check
+free resources and charge active leases at the same estimate.
+
+A second consecutive resource limit ends peer recovery with the exact
+signed failure. After escalation, another retry requires a proven increase
+and a further eligible tier online, for example 16 → 32 → 64 GiB. Other
+failures and expired leases interrupt the streak. The original deadline,
+attempt cap and independent Offline and Draft policies still apply.
+
+The completion log includes grant-time `worker_mem_mib`, `config_id` and
+receipt `peak_rss_kb`. Retry placement and ceilings stay in memory for
+rollback compatibility. After reload, `queue.json` still supplies failure
+classes and worker IDs. With two consecutive limits and no known last
+ceiling, all claims fail closed until the original dispatch deadline.
+No third attempt is spent and no receipt is reconstructed.
+
+Under `scheduler` in `GET /v1/stats`, `resource_limit_early_stops` counts committed
+stops before the attempt cap, excluding replays. `resource_limit_tier_skips`
+counts worker/job exclusions per primary scheduling scan, excluding the
+Draft recheck. Repeated polls can count the same job again. Both counters
+reset on restart.
+
 ### Backfill reservations
 
 With TRES enabled, the scheduler skips jobs the worker cannot run even

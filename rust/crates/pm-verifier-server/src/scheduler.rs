@@ -1,8 +1,8 @@
 //! Process-local scheduling hints. Eligibility and admission remain queue/worker decisions.
 use crate::payload::LeanPayload;
 use pm_verifier_contract::{
-    protocol::{ExecutionLease, FailureClass, WorkerTres},
-    queue::JobRecord,
+    protocol::{ExecutionLease, WorkerTres},
+    queue::{JobRecord, ResourceRetry},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -73,16 +73,106 @@ impl JobTresDemand {
     }
 
     pub fn trusted(job: &JobRecord, hints: Option<&JobHints>, ttl: u64) -> Self {
-        Self::estimate(
+        let retry = job.attempt_history.iter().any(|a| a.was_resource_limit());
+        Self::trusted_estimate(job, hints, ttl, retry)
+    }
+
+    /// Include the pending failure before settlement appends it to history.
+    pub fn after_limit(
+        job: &JobRecord,
+        hints: Option<&JobHints>,
+        ttl: u64,
+        peak_rss_kb: Option<u64>,
+        retry: ResourceRetry,
+    ) -> Self {
+        let mut demand = Self::trusted_estimate(job, hints, ttl, true);
+        demand.raise_memory(job.resource_mem_mib(), peak_rss_kb, retry);
+        demand
+    }
+
+    fn trusted_estimate(job: &JobRecord, hints: Option<&JobHints>, ttl: u64, retry: bool) -> Self {
+        let mut demand = Self::estimate(
             &job.request.capability,
-            !job.required_modules.is_empty() || hints.is_some_and(|h| h.affinity.mathlib),
-            job.attempt_history
-                .iter()
-                .any(|a| a.failure_class == Some(FailureClass::ResourceLimit)),
+            !job.required_modules.is_empty() || hints.is_some_and(JobHints::requires_mathlib),
+            retry,
             ttl,
             hints.and_then(|h| h.resource_hint),
-        )
+        );
+        for limit in job
+            .attempt_history
+            .iter()
+            .filter_map(|a| a.resource_limit.as_ref())
+        {
+            demand.raise_memory(limit.worker_mem_mib, limit.peak_rss_kb, limit.retry);
+        }
+        demand
     }
+
+    fn raise_memory(
+        &mut self,
+        worker_mem_mib: Option<u64>,
+        peak_rss_kb: Option<u64>,
+        retry: ResourceRetry,
+    ) {
+        let mut estimate = peak_rss_kb
+            .unwrap_or_default()
+            .saturating_mul(5)
+            .div_ceil(4 * 1024)
+            .min(1_048_576);
+        if let Some(failed) = worker_mem_mib {
+            // A peer retry must fit its own tier even when RSS headroom
+            // exceeds it. Never reduce a Host hint or the heavy minimum.
+            estimate = if retry == ResourceRetry::Recover {
+                estimate.min(failed)
+            } else {
+                estimate.max(failed.saturating_add(1))
+            };
+        }
+        self.mem_mib = self.mem_mib.max(estimate);
+    }
+}
+
+/// Apply before ranking, including the scalar Draft headroom check. Unknown
+/// ceilings allow failover to a different worker, never a same-worker retry.
+pub fn allows_resource_retry(
+    job: &JobRecord,
+    worker: &str,
+    config: Option<&str>,
+    mem_mib: Option<u64>,
+) -> bool {
+    // A third attempt needs positive evidence of another increase. A
+    // reloaded snapshot retains the streak, but loses the grant ceilings.
+    if let [.., prev, last] = job.attempt_history.as_slice() {
+        let ceiling = last.resource_limit.as_ref().and_then(|r| r.worker_mem_mib);
+        if prev.was_resource_limit()
+            && last.was_resource_limit()
+            && prev.attempt.checked_add(1) == Some(last.attempt)
+            && ceiling
+                .zip(mem_mib)
+                .is_none_or(|(failed, mem)| mem <= failed)
+        {
+            return false;
+        }
+    }
+    job.attempt_history
+        .iter()
+        .filter(|a| a.was_resource_limit())
+        .all(|a| {
+            let same_worker = a.worker_id == worker;
+            let Some(limit) = &a.resource_limit else {
+                return !same_worker;
+            };
+            match limit.worker_mem_mib {
+                None => !same_worker,
+                Some(failed) if limit.retry == ResourceRetry::Recover => {
+                    !same_worker && mem_mib.is_none_or(|mem| mem >= failed)
+                }
+                Some(failed) => {
+                    mem_mib.is_some_and(|mem| mem > failed)
+                        && (!same_worker || config != limit.config_id.as_deref())
+                }
+            }
+        })
 }
 
 #[derive(Clone)]
@@ -107,6 +197,10 @@ impl JobHints {
             resource_hint: None,
             recovered: true,
         }
+    }
+
+    pub fn requires_mathlib(&self) -> bool {
+        self.affinity.mathlib
     }
 
     pub fn conflicts_with(&self, other: &Self) -> bool {
@@ -175,6 +269,10 @@ impl TresBudget {
             .saturating_add(demand.est_duration_secs)
             .min(lease.expires_at);
         self.releases.push((finish, demand));
+    }
+
+    pub fn mem_mib_total(&self) -> u64 {
+        self.report.mem_mib_total
     }
 
     pub fn fits_total(&self, d: JobTresDemand) -> bool {
@@ -304,6 +402,8 @@ pub struct Scheduler {
     pub backfill_dispatches: u64,
     pub backfill_reservations: u64,
     pub draft_headroom_deferrals: u64,
+    pub resource_limit_early_stops: u64,
+    pub resource_limit_tier_skips: u64,
 }
 
 impl Default for Scheduler {
@@ -314,6 +414,8 @@ impl Default for Scheduler {
             backfill_dispatches: 0,
             backfill_reservations: 0,
             draft_headroom_deferrals: 0,
+            resource_limit_early_stops: 0,
+            resource_limit_tier_skips: 0,
             trusted_reserved_slots: 1,
         }
     }

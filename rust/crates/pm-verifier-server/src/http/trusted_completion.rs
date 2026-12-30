@@ -1,5 +1,82 @@
 use super::*;
-use pm_verifier_contract::queue::{CompleteResult, TrustPolicy};
+use pm_verifier_contract::queue::{CompleteResult, ResourceRetry, TrustPolicy};
+
+/// Prefer escalation regardless of registry iteration order. Eligibility is
+/// checked again against free resources when the selected tier polls.
+fn resource_retry(
+    cfg: &Config,
+    job: &JobRecord,
+    peak_rss_kb: Option<u64>,
+    t: u64,
+) -> ResourceRetry {
+    if job
+        .dispatch_deadline()
+        .is_some_and(|deadline| deadline <= t)
+    {
+        return ResourceRetry::Stop;
+    }
+    let failed = job.resource_mem_mib();
+    let reg = cfg.registry.lock().unwrap();
+    let hints = reg.job_hints.get(&job.request.request_id);
+    let demand =
+        |retry| JobTresDemand::after_limit(job, hints, cfg.lease_ttl_secs, peak_rss_kb, retry);
+    let escalated = demand(ResourceRetry::Escalate);
+    let recovery = demand(ResourceRetry::Recover);
+    let needs_mathlib =
+        cfg.cap.starts_with("lean4:") && hints.is_none_or(JobHints::requires_mathlib);
+    let mut choice = ResourceRetry::Stop;
+    for (id, w) in &reg.workers {
+        let placement = TrustedPlacement {
+            id,
+            member: w.member_id.as_deref().filter(|_| !w.is_static),
+            modules: &w.verified_modules,
+            config: w.capacity_config_id.as_deref(),
+        };
+        if !w.trusted
+            || !w.is_online(t)
+            || w.admission_slots(t) == 0
+            || w.dispatch_blocked(t, cfg.canary_interval)
+            || (needs_mathlib && !w.capacity_mathlib && placement.config.is_some())
+            || !scheduler::allows_resource_retry(
+                job,
+                id,
+                placement.config,
+                w.capacity_tres.map(|r| r.mem_mib_total),
+            )
+            || !placement.allows(cfg, job, &reg.submitters, t)
+            || cfg
+                .quarantine
+                .is_identity_quarantined(id, w.member_id.as_deref())
+        {
+            continue;
+        }
+        let same_worker = job
+            .active_lease
+            .as_ref()
+            .is_some_and(|l| l.worker_id == *id);
+        if let Some(report) = w.capacity_tres {
+            let budget = TresBudget::new(report);
+            if let Some(mem) = failed {
+                if report.mem_mib_total > mem
+                    && budget.fits_total(escalated)
+                    && (!same_worker || placement.config != job.resource_config_id())
+                {
+                    return ResourceRetry::Escalate;
+                }
+                if report.mem_mib_total != mem {
+                    continue;
+                }
+            }
+            if !budget.fits_total(recovery) {
+                continue;
+            }
+        }
+        if !same_worker {
+            choice = ResourceRetry::Recover;
+        }
+    }
+    choice
+}
 
 pub(super) fn settle(
     cfg: &Config,
@@ -14,11 +91,13 @@ pub(super) fn settle(
     let (elapsed_ms, peak_rss_kb) = (receipt.elapsed_ms, receipt.peak_rss_kb);
     let mut sample = None;
     let mut declared_job = false;
-    let (result, _) = cfg.queue.transact_maybe_with_rollback(
+    let (result, lease_config_id, worker_mem_mib, _) = cfg.queue.transact_maybe_with_rollback(
         |q| {
             // Settlement clears the active resource lease, including on retry.
             let mut lease_config_id = None;
+            let mut worker_mem_mib = None;
             if let Some(job) = q.jobs.get(&request_id) {
+                worker_mem_mib = job.resource_mem_mib();
                 lease_config_id = job.resource_config_id().map(str::to_owned);
                 declared_job = !job.required_modules.is_empty();
                 // A completed replay may have already removed its sidecar.
@@ -27,7 +106,17 @@ pub(super) fn settle(
                 }
             }
             let policy = TrustPolicy::with_trusted_executor(&worker.worker_id)?;
-            let result = q.complete_trusted(receipt, &policy, now(), retry_same_worker)?;
+            let current = now();
+            let result = q.complete_trusted_with_resource_retry(
+                receipt,
+                &policy,
+                current,
+                retry_same_worker,
+                |job| resource_retry(cfg, job, peak_rss_kb, current),
+            )?;
+            let early_stop = matches!(result, CompleteResult::Completed { .. })
+                && failure_class == Some(FailureClass::ResourceLimit)
+                && attempt < q.max_attempts;
             // Recheck member-wide quarantine immediately before either a new
             // signature or a replay repair. An error discards the queue change.
             let sign = |receipt: &Receipt| {
@@ -53,9 +142,9 @@ pub(super) fn settle(
                 }
                 CompleteResult::Requeued { .. } => {}
             }
-            Ok(((result, lease_config_id), true))
+            Ok(((result, lease_config_id, worker_mem_mib, early_stop), true))
         },
-        |(result, lease_config_id)| {
+        |(result, lease_config_id, _, early_stop)| {
             let terminal = !matches!(result, CompleteResult::Requeued { .. });
             if terminal {
                 cfg.payloads.remove(&request_id);
@@ -78,6 +167,10 @@ pub(super) fn settle(
             if matches!(result, CompleteResult::Replayed { .. }) {
                 return;
             }
+            if *early_stop {
+                let count = &mut reg.scheduler.resource_limit_early_stops;
+                *count = count.saturating_add(1);
+            }
             if let Some(w) = reg.touch(worker, t) {
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
                 w.record_peak_rss_kb(peak_rss_kb);
@@ -95,7 +188,7 @@ pub(super) fn settle(
                 crate::telemetry::now_ms(),
             );
         },
-        |(result, _)| {
+        |(result, ..)| {
             // A repaired signature for a previously committed receipt remains valid.
             if matches!(result, CompleteResult::Completed { .. }) {
                 cfg.signer.remove(&request_id);
@@ -110,7 +203,8 @@ pub(super) fn settle(
             .record_verified_sample(&sample);
     }
     if matches!(result, CompleteResult::Requeued { .. }) {
-        if declared_job {
+        // A single notification may wake only an excluded worker.
+        if declared_job || failure_class == Some(FailureClass::ResourceLimit) {
             cfg.notify_trusted.notify_waiters();
         } else {
             cfg.notify_trusted.notify_one();
@@ -134,6 +228,9 @@ pub(super) fn settle(
             "epoch": epoch,
             "outcome": outcome,
             "failure_class": failure_class,
+            "worker_mem_mib": worker_mem_mib,
+            "config_id": lease_config_id,
+            "peak_rss_kb": peak_rss_kb,
         })
     );
     Ok(Json(response))
