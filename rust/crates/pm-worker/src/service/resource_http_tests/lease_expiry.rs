@@ -148,7 +148,7 @@ fn runner_enforces_deadline_without_a_renewer_or_cancel_signal() {
     let control =
         crate::service::RenewControl::new(ShutdownControl::new(cfg.drain_timeout, false), deadline);
     thread::scope(|scope| {
-        let runner = scope.spawn(|| dispatch_plan(plan, &request, &cfg, &control));
+        let runner = scope.spawn(|| dispatch_plan(plan, &request, &cfg, &control).unwrap());
         let child = wait_for_live_child_pid(&pid_file);
         let result = runner.join().unwrap();
         assert_eq!(result.outcome, Outcome::InfraFault);
@@ -206,4 +206,148 @@ fn long_poll_requires_fresh_coverage_and_charges_renew_response_delay() {
         assert!(confirmed >= before + Duration::from_millis(4100));
         assert!(confirmed <= received + Duration::from_millis(4250));
     });
+}
+
+#[test]
+fn lean_lake_and_workspace_wait_enforce_confirmed_deadline_without_renewer() {
+    use crate::service::RenewControl;
+
+    for phase in ["lean", "lake", "lock"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut local = setup_stub_lean_workspace(dir.path());
+        let pid_file = dir.path().join("child.pid");
+        if phase == "lake" {
+            local.lake = Some(dir.path().join("lake"));
+        }
+        let program = local.lake.as_ref().unwrap_or(&local.lean);
+        fs::write(
+            program,
+            "#!/bin/sh\necho $$ > child.pid\nexec /bin/sleep 10\n",
+        )
+        .unwrap();
+        fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = test_cfg(dir.path().into(), Some("lean4:l1"), None, None);
+        let _lock = (phase == "lock").then(|| hold_workspace_lock(dir.path()));
+        let source = "theorem goal : True := by trivial\n";
+        let request = sample_req("lean4:l1", source.as_bytes());
+        let plan = local.build_plan(RemoteLeanPayload {
+            request: request.clone(),
+            source: source.into(),
+            signatures: vec!["theorem goal : True".into()],
+            allowed_imports: Some(BTreeSet::new()),
+            required_modules: BTreeSet::new(),
+            target_module: None,
+            allow_sorry: false,
+        });
+        // No renewal thread can signal cancellation, as when blocked on stderr.
+        let initial = Instant::now() + Duration::from_millis(500);
+        let control = RenewControl::new(ShutdownControl::new(cfg.drain_timeout, false), initial);
+        thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| dispatch_plan(Plan::Lean(plan), &request, &cfg, &control).unwrap());
+            let child = (phase != "lock").then(|| wait_for_live_child_pid(&pid_file));
+            let deadline = if phase == "lean" {
+                // A confirmed renewal must extend coverage for an active compiler.
+                let extended = initial + Duration::from_millis(250);
+                *control.deadline.lock().unwrap() = extended;
+                extended
+            } else {
+                initial
+            };
+            let result = worker.join().unwrap();
+            assert_eq!(result.outcome, Outcome::InfraFault);
+            assert!(control.cancel.load(Ordering::Acquire));
+            assert!(Instant::now() >= deadline);
+            assert!(
+                Instant::now() < deadline + Duration::from_millis(250),
+                "{phase}"
+            );
+            if let Some(pid) = child {
+                assert!(!child_is_alive(pid));
+            } else {
+                assert!(!pid_file.exists());
+            }
+        });
+    }
+}
+
+#[test]
+fn watchdog_spawn_failure_skips_lean_stops_renewal_and_resumes_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = setup_stub_lean_workspace(dir.path());
+    fs::write(&local.lean, "#!/bin/sh\ntouch executed\n").unwrap();
+    let mut cfg = test_cfg(dir.path().into(), Some("lean4:l1"), None, None);
+    cfg.local_lean = Some(local);
+    cfg.renew_interval = Some(Duration::from_millis(500));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    cfg.base = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let mut shutdown = ShutdownControl::new(cfg.drain_timeout, false);
+    shutdown.watchdog_spawn_error = Some(libc::EAGAIN);
+    let stop = shutdown.clone();
+    let server = thread::spawn(move || {
+        let _guard = StopOnServerPanic(stop.clone());
+        let source = "theorem goal : True := by trivial\n";
+        let request = sample_req("lean4:l1", source.as_bytes());
+        serve_lease(&listener, &request, &sample_lease(&request, 220));
+        write_http_json(
+            &mut expect_http(&listener, "/v1/payload"),
+            "200 OK",
+            &json!({
+                "request": request, "source": source, "signatures": ["theorem goal : True"],
+                "allowed_imports": []
+            }),
+        );
+        write_http_json(
+            &mut expect_http(&listener, "/v1/start"),
+            "200 OK",
+            &json!({"status":"started"}),
+        );
+        // Retry backoff exceeds the renewal interval. A leaked renewer, a
+        // false completion or a post-start decline would reach us first.
+        write_http_json(
+            &mut expect_http(&listener, "/v1/capacity"),
+            "200 OK",
+            &resource_ack(),
+        );
+        let mut poll = expect_http(&listener, "/v1/resource-claim");
+        stop.request_drain();
+        write_http_json(&mut poll, "200 OK", &json!(null));
+    });
+    let client = loopback_test_client(TEST_HTTP_LIMIT);
+    run_loop(&client, &client, &cfg, &shutdown).unwrap();
+    join_test_http(server);
+    assert!(!dir.path().join("executed").exists());
+    assert_eq!(cfg.ledger.used(), (0, 0, 0));
+}
+
+#[test]
+fn job_guard_stops_renewer_on_dispatch_unwind() {
+    use crate::service::{spawn_lease_renewer, StopJobOnDrop};
+
+    let dir = tempfile::tempdir().unwrap();
+    let control = test_control();
+    let request = sample_req("lean4:l1", b"payload");
+    let renewer = spawn_lease_renewer(
+        loopback_test_client(TEST_HTTP_LIMIT),
+        "http://127.0.0.1:1/v1/renew".parse().unwrap(),
+        "test".into(),
+        &sample_lease(&request, 220),
+        Duration::from_secs(20),
+        dir.path().join("heartbeat"),
+        &control,
+    )
+    .unwrap();
+
+    let unwind = std::panic::catch_unwind(|| {
+        let _stop_job = StopJobOnDrop(&control.done);
+        control
+            .with_lease_watchdog(|_| panic!("dispatch panicked"))
+            .unwrap()
+    });
+    assert!(unwind.is_err());
+    assert!(control.done.load(Ordering::Acquire));
+    renewer.exited.recv_timeout(TEST_HTTP_LIMIT).unwrap();
+    renewer.handle.join().unwrap();
 }
