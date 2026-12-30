@@ -75,8 +75,8 @@ private def scan (parent : Expr) (types : Array Expr)
 /-- Discard unused constructor fields before counting local hypotheses. Both
     kernel projections and projection functions such as `And.left` can hide
     references under a binder. Reduce projections, identity wrappers and
-    reducible matches, without normalizing arbitrary theorem bodies. A selected
-    function can expose another beta redex. -/
+    reducible matches, recursors and conditionals, without normalizing arbitrary
+    theorem bodies. A selected function can expose another beta redex. -/
 private def reduceFields (proof : Expr) (deadline : Nat) : MetaM Expr :=
   Meta.transform proof (pre := fun e => do
     if !e.hasFVar then return .done e
@@ -91,7 +91,9 @@ private def reduceFields (proof : Expr) (deadline : Nat) : MetaM Expr :=
       | .const fn _ =>
         if fn == ``id && args.size ≥ 2 then
           return .visit (mkAppN args[1]! (args.extract 2))
-        if let .reduced body ← reduceMatcher? e then return .visit body
+        if fn == ``Function.const || fn == ``And.elim || fn == ``ite || fn == ``dite then
+          if let some body ← unfoldDefinition? e then return .visit body
+        if let some body ← reduceRecMatcher? e then return .visit body
         let some info ← getProjectionFnInfo? fn | return .done e
         let some value := args[info.numParams]? | return .done e
         let some field ← projectCore? value.consumeMData info.i | return .done e

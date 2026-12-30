@@ -138,6 +138,61 @@ theorem case_essential_match (h0 : A) (h1 : B) : B ∧ A :=
   match And.intro h0 h1 with | ⟨x, y⟩ => ⟨y, x⟩
 run_meta check ``case_essential_match 2 0
 
+theorem case_unused_const (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, Function.const C h1 h2⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_const 3 0
+
+theorem case_unused_rec (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, And.rec (motive := fun _ : B ∧ C => B) (fun x _ => x) (And.intro h1 h2)⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_rec 3 0
+
+theorem case_unused_cases (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, by
+    have u : B ∧ C := ⟨h1, h2⟩
+    cases u with
+    | intro x _ => exact x⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_cases 3 0
+
+theorem case_unused_elim (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, And.elim (fun x _ => x) (And.intro h1 h2)⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_elim 3 0
+
+theorem case_unused_ite (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, (if True then (fun _ : C => h1) else (fun _ : C => h1)) h2⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_ite 3 0
+
+theorem case_unused_dite (h0 : A) (h1 : B) (h2 : A → B) : A ∧ B :=
+  ⟨h0, if _h : False then h2 h0 else h1⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_dite 3 0
+
+theorem case_essential_const (h0 : A) (h1 : B) : A ∧ B :=
+  ⟨h0, Function.const A h1 h0⟩
+run_meta check ``case_essential_const 2 0
+
+theorem case_essential_rec (h0 : A) (h1 : B) : B ∧ A :=
+  And.rec (motive := fun _ : A ∧ B => B ∧ A) (fun x y => ⟨y, x⟩) (And.intro h0 h1)
+run_meta check ``case_essential_rec 2 0
+
+theorem case_essential_elim (h0 : A) (h1 : B) : B ∧ A :=
+  And.elim (fun x y => ⟨y, x⟩) (And.intro h0 h1)
+run_meta check ``case_essential_elim 2 0
+
+theorem case_essential_ite (h0 : A) (h1 : B) : A ∧ B :=
+  ⟨h0, (if True then (fun b : B => b) else (fun b : B => b)) h1⟩
+run_meta check ``case_essential_ite 2 0
+
 theorem case_unused_new (h0 : A) (h1 : B) (_h2 : C) : A ∧ B :=
   ⟨h0, h1⟩
 /-- error: REFLECTOR_UNUSED_CHILD -/

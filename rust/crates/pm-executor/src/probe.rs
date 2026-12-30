@@ -403,7 +403,11 @@ pub(crate) fn execute_targets(
     };
     let (mut source, insert_after_line, injected_lines) =
         insert_frozen_bindings(probe.source, frozen_checks);
-    let semantic = !frozen_checks.is_empty() && crate::reflector::expand(&mut source, targets);
+    let semantic = if frozen_checks.is_empty() {
+        crate::reflector::Mode::Disabled
+    } else {
+        crate::reflector::expand(&mut source, targets, probe.source)
+    };
     if !frozen_checks.is_empty() {
         source.push_str(
             "section\nset_option linter.unusedVariables false\nset_option linter.deprecated false\n",

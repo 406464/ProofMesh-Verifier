@@ -68,7 +68,11 @@ impl PrewarmPool {
 
         let (mut wrapped, insert_after_line, injected_lines) =
             insert_frozen_bindings(&stripped_source, frozen_checks);
-        let semantic = !frozen_checks.is_empty() && crate::reflector::expand(&mut wrapped, targets);
+        let semantic = if frozen_checks.is_empty() {
+            crate::reflector::Mode::Disabled
+        } else {
+            crate::reflector::expand(&mut wrapped, targets, probe.source)
+        };
         if !frozen_checks.is_empty() {
             wrapped.push_str(
                 "section\nset_option linter.unusedVariables false\nset_option linter.deprecated false\n",
