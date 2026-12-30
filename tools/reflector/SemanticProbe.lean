@@ -72,6 +72,32 @@ private def scan (parent : Expr) (types : Array Expr)
 
   return .pass
 
+/-- Discard unused constructor fields before counting local hypotheses. Both
+    kernel projections and projection functions such as `And.left` can hide
+    references under a binder. Reduce projections, identity wrappers and
+    reducible matches, without normalizing arbitrary theorem bodies. A selected
+    function can expose another beta redex. -/
+private def reduceFields (proof : Expr) (deadline : Nat) : MetaM Expr :=
+  Meta.transform proof (pre := fun e => do
+    if !e.hasFVar then return .done e
+    budget deadline
+    return .continue) (post := fun e => do
+      if e.isHeadBetaTarget then return .visit e.headBeta
+      let args := e.getAppArgs
+      match e.getAppFn.consumeMData with
+      | .proj _ i value =>
+        let some field ← projectCore? value.consumeMData i | return .done e
+        return .visit (mkAppN field args)
+      | .const fn _ =>
+        if fn == ``id && args.size ≥ 2 then
+          return .visit (mkAppN args[1]! (args.extract 2))
+        if let .reduced body ← reduceMatcher? e then return .visit body
+        let some info ← getProjectionFnInfo? fn | return .done e
+        let some value := args[info.numParams]? | return .done e
+        let some field ← projectCore? value.consumeMData info.i | return .done e
+        return .visit (mkAppN field (args.extract (info.numParams + 1)))
+      | _ => return .done e)
+
 private def dependencies (args : Array Expr) (value : Expr) (existing deadline : Nat) :
     MetaM Verdict := do
   -- The actual glue format uses local hypotheses. Constants alone cannot see
@@ -79,6 +105,7 @@ private def dependencies (args : Array Expr) (value : Expr) (existing deadline :
   budget deadline
   let proof ← zetaReduce (← Core.betaReduce (mkAppN value args))
   if proof.getUsedConstants.contains ``sorryAx then return .inconclusive
+  let proof ← reduceFields proof deadline
   for i in [existing:args.size] do
     budget deadline
     unless proof.containsFVar args[i]!.fvarId! do return .unused

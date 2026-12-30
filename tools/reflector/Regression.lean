@@ -90,6 +90,54 @@ theorem case_unused_beta (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
 #guard_msgs in
 run_meta check ``case_unused_beta 3 0
 
+theorem case_unused_proj (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, (And.intro h1 h2).left⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_proj 3 0
+
+theorem case_unused_whole (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  (And.intro (And.intro h0 h1) h2).left
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_whole 3 0
+
+theorem case_unused_nested_proj (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  let p := And.intro h2 (And.intro h0 h1)
+  ⟨p.right.left, p.right.right⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_nested_proj 3 2
+
+theorem case_unused_proj_apply (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, (And.intro (fun _ : C => h1) h0).left h2⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_proj_apply 3 0
+
+theorem case_unused_under_lambda (h0 : ∀ n : Nat, F n) (h1 : B) (h2 : C) :
+    ∀ n : Nat, F n ∧ B :=
+  fun n => ⟨(And.intro h2 (h0 n)).right, h1⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_under_lambda 3 0
+
+theorem case_unused_id (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, (id (And.intro h1 h2)).left⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_id 3 0
+
+theorem case_unused_match (h0 : A) (h1 : B) (h2 : C) : A ∧ B :=
+  ⟨h0, match And.intro h2 h1 with | ⟨_, y⟩ => y⟩
+/-- error: REFLECTOR_UNUSED_CHILD -/
+#guard_msgs in
+run_meta check ``case_unused_match 3 0
+
+theorem case_essential_match (h0 : A) (h1 : B) : B ∧ A :=
+  match And.intro h0 h1 with | ⟨x, y⟩ => ⟨y, x⟩
+run_meta check ``case_essential_match 2 0
+
 theorem case_unused_new (h0 : A) (h1 : B) (_h2 : C) : A ∧ B :=
   ⟨h0, h1⟩
 /-- error: REFLECTOR_UNUSED_CHILD -/
@@ -109,6 +157,15 @@ run_meta check ``case_ordinary 2 0
 theorem case_essential_let (h0 : A) (h1 : B) : A ∧ B :=
   let p := h1; ⟨h0, p⟩
 run_meta check ``case_essential_let 2 0
+
+theorem case_essential_proj (h0 : A) (h1 : B) : B ∧ A :=
+  let p := And.intro h0 h1
+  ⟨p.right, p.left⟩
+run_meta check ``case_essential_proj 2 0
+
+theorem case_proj_of_child (h0 : A ∧ C) (h1 : B) : A ∧ B :=
+  ⟨h0.left, h1⟩
+run_meta check ``case_proj_of_child 2 0
 
 theorem case_existing_easy (_h0 : 0 < 1) (h1 : A) (h2 : B) : A ∧ B :=
   ⟨h1, h2⟩
