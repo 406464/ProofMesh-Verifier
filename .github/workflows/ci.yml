@@ -16,6 +16,7 @@ jobs:
           persist-credentials: false
       - run: rustup default stable
       - run: cargo fmt --all --check
+      - run: python3 tests/test_draft_plan_inventory.py
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo test --workspace --locked
 
