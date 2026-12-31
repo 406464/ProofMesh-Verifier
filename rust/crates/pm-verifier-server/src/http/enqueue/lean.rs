@@ -31,11 +31,10 @@ pub(in crate::http) async fn enqueue_lean(
         }
         let request_id = payload.request.request_id.clone();
         let status = cfg.draft_queue.lock().unwrap().enqueue(payload, now())?;
-        cfg.registry
-            .lock()
-            .unwrap()
-            .telemetry
-            .record_enqueue(&request_id, crate::telemetry::now_ms());
+        cfg.registry.lock().unwrap().telemetry.record_enqueue(
+            &crate::telemetry::draft_key(&request_id),
+            crate::telemetry::now_ms(),
+        );
         cfg.notify_draft.notify_waiters();
         return Ok(Json(json!({
             "status": status,
