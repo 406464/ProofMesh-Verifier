@@ -89,22 +89,6 @@ fn lean_reports_sampled_host_and_cgroup_headroom_without_rotating_readiness() {
 }
 
 #[test]
-fn lean_failed_cgroup_read_cannot_reuse_a_healthy_sample() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let cfg = test_cfg(root.into(), Some("lean4:l1"), Some("lean436"), None);
-    fs::write(root.join("groups/memory.max"), (16u64 << 30).to_string()).unwrap();
-    let usage = root.join("groups/memory.current");
-    fs::write(&usage, (2u64 << 30).to_string()).unwrap();
-    let free = || super::capacity_payload(&cfg, 1, "ready")["tres"]["mem_mib_available"].clone();
-    super::current_capacity(&cfg).unwrap();
-    assert_eq!(free(), 14336);
-    fs::write(&usage, "invalid").unwrap();
-    assert!(super::current_capacity(&cfg).is_err());
-    assert_eq!(free(), 0);
-}
-
-#[test]
 fn runner_capacity_advertises_the_operator_memory_ceiling() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_cfg(
@@ -182,4 +166,20 @@ fn check_sampled_report(capability: &str, environment: &str) {
     set_available(root, 4);
     super::current_capacity(&cfg).unwrap();
     assert_eq!(reported(), 0);
+}
+
+#[test]
+fn lean_failed_cgroup_read_cannot_reuse_a_healthy_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cfg = test_cfg(root.into(), Some("lean4:l1"), Some("lean436"), None);
+    fs::write(root.join("groups/memory.max"), (16u64 << 30).to_string()).unwrap();
+    let usage = root.join("groups/memory.current");
+    fs::write(&usage, (2u64 << 30).to_string()).unwrap();
+    let free = || super::capacity_payload(&cfg, 1, "ready")["tres"]["mem_mib_available"].clone();
+    super::current_capacity(&cfg).unwrap();
+    assert_eq!(free(), 14336);
+    fs::write(&usage, "invalid").unwrap();
+    assert!(super::current_capacity(&cfg).is_err());
+    assert_eq!(free(), 0);
 }
