@@ -7,7 +7,7 @@ impl QueueStore {
             lock_path: state_dir.join("queue.json.lock"),
             default_max_attempts: DEFAULT_MAX_ATTEMPTS,
             explicit_max_attempts: None,
-            sweep_diagnostics: Default::default(),
+            sweep_diagnostics: std::sync::Arc::new(std::sync::Once::new()),
             snapshots: Default::default(),
         }
     }
