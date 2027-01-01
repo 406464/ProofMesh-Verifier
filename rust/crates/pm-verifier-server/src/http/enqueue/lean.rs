@@ -32,13 +32,16 @@ pub(in crate::http) async fn enqueue_lean(
         let request_id = payload.request.request_id.clone();
         let mut drafts = cfg.draft_queue.lock().unwrap();
         let status = drafts.enqueue(payload, now())?;
-        let mut reg = cfg.registry.lock().unwrap();
         if status == "enqueued" {
+            // A reused ID starts a fresh interval even if the last queue
+            // entry expired without a worker completion. Ignore replays.
+            let mut reg = cfg.registry.lock().unwrap();
             reg.telemetry.drafts.enqueue(&request_id);
+            reg.telemetry.record_fresh_draft(
+                &crate::telemetry::draft_key(&request_id),
+                crate::telemetry::now_ms(),
+            );
         }
-        reg.telemetry
-            .record_enqueue(&request_id, crate::telemetry::now_ms());
-        drop(reg);
         drop(drafts);
         cfg.notify_draft.notify_waiters();
         return Ok(Json(json!({

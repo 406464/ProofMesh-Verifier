@@ -21,6 +21,7 @@ struct Attempt {
     enqueued: Option<Instant>,
     wait_ms: Option<u64>,
     worker: Worker,
+    deferred: Option<(u32, String)>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -116,7 +117,21 @@ impl Jobs {
 
     pub(crate) fn complete(&mut self, id: &str, terminal: bool, worker: Worker) {
         if terminal {
-            self.attempt(id).worker = worker;
+            let attempt = self.attempt(id);
+            attempt.worker = worker;
+            attempt.deferred = None;
+        }
+    }
+
+    pub(crate) fn complete_draft(&mut self, r: &Receipt, terminal: bool, worker: Worker) {
+        if !terminal && r.failure_class == Some(FailureClass::ResourceLimit) {
+            // If no peer can accept this job, reaping or a pre-start decline
+            // settles the original receipt without a second completion.
+            let attempt = self.attempt(&r.request_id);
+            attempt.worker = worker;
+            attempt.deferred = Some((r.attempt, r.worker_id.clone()));
+        } else {
+            self.complete(&r.request_id, terminal, worker);
         }
     }
 
@@ -131,7 +146,12 @@ impl Jobs {
                 metrics["queue_wait_ms"] = json!(ms);
             }
         }
-        if body["state"] == "completed" || body["state"] == "exhausted" {
+        let matches_receipt = attempt.deferred.as_ref().is_none_or(|(number, id)| {
+            body["attempts"] == *number
+                && body["draft_result"]["worker_id"] == id.as_str()
+                && body["draft_result"]["failure_class"] == "resource_limit"
+        });
+        if matches_receipt && (body["state"] == "completed" || body["state"] == "exhausted") {
             let worker = attempt.worker;
             if let Some(ms) = worker.compile_ms {
                 metrics["compile_ms"] = json!(ms);
@@ -203,6 +223,33 @@ mod tests {
         assert_eq!(jobs.jobs.len(), Jobs::CAP);
         assert!(!jobs.jobs.contains_key("0"));
         assert!(jobs.jobs.contains_key("1"));
+    }
+
+    #[test]
+    fn deferred_resource_report_is_not_attributed_to_an_expired_retry() {
+        let mut jobs = Jobs::default();
+        jobs.enqueue("id");
+        jobs.claim("id");
+        let attempt = jobs.attempt("id");
+        attempt.worker.compile_ms = Some(12);
+        attempt.deferred = Some((1, "original".to_owned()));
+        let mut res = json!({
+            "state":"completed", "attempts":2,
+            "draft_result":{"worker_id":"peer","failure_class":"timeout"}
+        });
+        jobs.attach("id", &mut res);
+        assert!(res["metrics"]["queue_wait_ms"].is_u64());
+        assert!(res["metrics"].get("compile_ms").is_none());
+        jobs.complete(
+            "id",
+            true,
+            Worker {
+                compile_ms: Some(27),
+                ..Worker::default()
+            },
+        );
+        jobs.attach("id", &mut res);
+        assert_eq!(res["metrics"]["compile_ms"], 27);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::{
     RESOURCE_CAPACITY_TTL_SECS,
 };
 use crate::{
-    draft_queue::DraftCompleteOutcome,
+    draft_queue::{resource_reason, DraftCompleteOutcome},
     registry::{is_worker_fault, CompatTarget},
 };
 use axum::{
@@ -136,9 +136,7 @@ pub(super) async fn complete(
         {
             let mut reg = cfg.registry.lock().unwrap();
             let terminal = matches!(outcome, DraftCompleteOutcome::Completed { .. });
-            reg.telemetry
-                .drafts
-                .complete(&r.request_id, terminal, report);
+            reg.telemetry.drafts.complete_draft(&r, terminal, report);
             drop(drafts);
             if let Some(w) = reg.workers.get_mut(&identity.worker_id) {
                 w.touch_active_capacity(t, RESOURCE_CAPACITY_TTL_SECS);
@@ -154,7 +152,7 @@ pub(super) async fn complete(
                 }
             }
             reg.telemetry.record_completion(
-                &r.request_id,
+                &crate::telemetry::draft_key(&r.request_id),
                 &identity.worker_id,
                 identity.member_id.as_deref(),
                 r.outcome,
@@ -172,6 +170,9 @@ pub(super) async fn complete(
             "{}",
             json!({
                 "event": "draft_completed",
+                "resource_reason": resource_reason(&r),
+                "requeued": matches!(outcome, DraftCompleteOutcome::Requeued),
+                "peak_rss_kb": r.peak_rss_kb,
                 "worker_id": identity.worker_id,
                 "member_id": identity.member_id,
                 "request_id": r.request_id,

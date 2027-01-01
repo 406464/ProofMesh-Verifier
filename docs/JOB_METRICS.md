@@ -16,6 +16,9 @@ on a timed-out probe:
   probe setup and checking its output. The cold path and prewarmed path
   exclude workspace lock waits and preflight. Worker `elapsed_ms` has a
   broader scope and cannot stand in for a missing probe measurement.
+  When a draft's resource retry finds no eligible peer and the original
+  receipt becomes final, its measurements are retained. A later lease
+  timeout does not inherit measurements from that original receipt.
 - `peak_rss_mb` is from the reported peak in KiB divided by 1024. Group
   memory usage and group OOM counters are never treated as one job's RSS.
   The standard Lean worker reports the smaller of its Lean `-M` setting and
